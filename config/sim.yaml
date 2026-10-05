@@ -37,6 +37,9 @@
             b_gyr_cov: 4.0e-10
             laser_point_cov_xy: 0.2
             laser_point_cov_z: 0.2
+            # true: AHRS-orientation + accel-gravity attitude updates every scan, also without
+            # DVL/pressure (otherwise they only run on the aided path). Default = original.
+            attitude_updates_always: false
             fov_degree:    90.0
             det_range:     15.0
             extrinsic_T: [ 0.09382, -0.02148, 0.11593 ]

@@ -104,6 +104,10 @@ Eigen::Quaterniond imu_orientation_ref = Eigen::Quaterniond::Identity();
 bool accel_attitude_ref_ready = false;
 double accel_attitude_cov = 1.2184697e-3;  // (2 deg)^2
 double accel_attitude_norm_gate = 2.0;
+// Apply the AHRS-orientation and accelerometer-gravity attitude updates every scan even
+// when no DVL/pressure/magnetometer is enabled. Default false = original behaviour, where
+// they only run on the auxiliary-fusion path.
+bool attitude_updates_always = false;
 ObservabilityManager obs_manager;
 double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min = 0, fov_deg = 0;
 double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
@@ -1092,6 +1096,7 @@ public:
         this->declare_parameter<double>("mapping.imu_orientation_gate_sigma", 0.0);
         this->declare_parameter<double>("mapping.accel_attitude_cov", 1.2184697e-3);
         this->declare_parameter<double>("mapping.accel_attitude_norm_gate", 2.0);
+        this->declare_parameter<bool>("mapping.attitude_updates_always", false);
         this->declare_parameter<bool>("mapping.noiseless_imu", false);
         this->declare_parameter<vector<double>>("mapping.imu_gyro_scale", {1.0, 1.0, 1.0});
         ObservabilityManager::declare_parameters(*this);
@@ -1173,6 +1178,7 @@ public:
         this->get_parameter_or<double>("mapping.imu_orientation_gate_sigma", imu_orientation_gate_sigma, 0.0);
         this->get_parameter_or<double>("mapping.accel_attitude_cov", accel_attitude_cov, 1.2184697e-3);
         this->get_parameter_or<double>("mapping.accel_attitude_norm_gate", accel_attitude_norm_gate, 2.0);
+        this->get_parameter_or<bool>("mapping.attitude_updates_always", attitude_updates_always, false);
         this->get_parameter_or<bool>("mapping.noiseless_imu",noiseless_imu,false);
         {
             vector<double> scale_vec = {1.0, 1.0, 1.0};
@@ -1460,6 +1466,13 @@ private:
                 // This is the original FAST-LIO2 path: one scan-bounded IMU
                 // propagation/deskew and no extra attitude or auxiliary update.
                 p_imu->Process(Measures, kf, feats_undistort);
+                // Optional: the same attitude updates the aided path applies, so a
+                // no-DVL configuration still has an AHRS (thesis/attitude-prior).
+                if (attitude_updates_always && !Measures.imu.empty())
+                {
+                    apply_imu_orientation_update(Measures.imu.back());
+                    apply_accel_attitude_update(Measures.imu.back());
+                }
             }
             else
             {
