@@ -179,6 +179,11 @@ public:
         // bench (Spearman 0.73-0.97 vs ~0.5 for reprojection); at 0.3 it cost ~1% of good
         // clear-water measurements and cut semi bad measurements to ~3%.
         double gate_max_gyro_deg = 0.0;
+        // Which state blocks the visual velocity residual may correct (diagnostic switch):
+        //   full          velocity + attitude + gyro bias (lever arm)   [previous behaviour]
+        //   no_bias       velocity + attitude
+        //   velocity_only velocity only
+        std::string jacobian_blocks = "full";
     };
 
     struct Diagnostics
@@ -487,6 +492,15 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
     declared("visual.sonar_seed_min_gradient", params_.sonar_seed_min_gradient);
     declared("visual.sonar_seed_max", params_.sonar_seed_max);
     declared("visual.gate_max_gyro_deg", params_.gate_max_gyro_deg);
+    declared("visual.jacobian_blocks", params_.jacobian_blocks);
+    if (params_.jacobian_blocks != "full" && params_.jacobian_blocks != "no_bias" &&
+        params_.jacobian_blocks != "velocity_only")
+    {
+        RCLCPP_WARN(node.get_logger(), "visual.jacobian_blocks '%s' unknown, using 'full'",
+                    params_.jacobian_blocks.c_str());
+        params_.jacobian_blocks = "full";
+    }
+    RCLCPP_INFO(node.get_logger(), "VisualFusion jacobian_blocks=%s", params_.jacobian_blocks.c_str());
     declared("visual.max_image_age", params_.max_image_age);
     if (params_.front_end != "gftt" && params_.front_end != "gftt_mask" &&
         params_.front_end != "sonar_klt")
@@ -1161,9 +1175,15 @@ inline bool VisualFusion::build_update(const state_ikfom &state,
     // For the gyro bias, omega = raw_gyro - bg gives d(omega x p)/d(bg) = skew(p).
     // H is the derivative of h(x), paired with the innovation z - h(x).
     Eigen::MatrixXd H_vis = Eigen::MatrixXd::Zero(3, state_ikfom::DOF);
-    H_vis.block<3, 3>(0, 3) = R_cam_body * skew_sym_mat<double>(v_imu_body);
     H_vis.block<3, 3>(0, 12) = A;
-    H_vis.block<3, 3>(0, 15) = R_cam_body * skew_sym_mat<double>(p_cam_body);
+    if (params_.jacobian_blocks != "velocity_only")
+    {
+        H_vis.block<3, 3>(0, 3) = R_cam_body * skew_sym_mat<double>(v_imu_body);
+    }
+    if (params_.jacobian_blocks == "full")
+    {
+        H_vis.block<3, 3>(0, 15) = R_cam_body * skew_sym_mat<double>(p_cam_body);
+    }
     // Frame-to-frame displacement carries no information about absolute position, so the
     // position block stays zero. Changing that needs a map-anchored measurement, not a
     // different Jacobian.
