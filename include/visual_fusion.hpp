@@ -25,6 +25,7 @@
 // *whether* vision should be trusted -- that is the visibility gate's job (Phase 4). Here
 // the update is unconditional, which is exactly the "always-on VIO" arm of the evaluation.
 
+#include <cmath>
 #include <deque>
 #include <mutex>
 #include <fstream>
@@ -132,6 +133,7 @@ public:
 
         // Per-measurement CSV for calibrating the thresholds against ground truth.
         std::string debug_csv;
+        std::string debug_features;  // per-feature dump (tracks, depth, PnP inliers); empty = off
 
         // Downscale before tracking. The 1920x1080 underwater camera is far higher
         // resolution than feature tracking needs, and the sonar cloud is sparse enough
@@ -145,6 +147,10 @@ public:
         // every semi measurement paired an image with sonar depth from a different moment
         // (65% bad updates) and nothing flagged it. One scan period is a safe limit. 0 disables.
         double max_image_age = 0.25;
+        // Camera clock correction (s), 2026-12-09: true capture time = image header stamp + time_offset.
+        // Estimate it with sea_kit/tools/cam_time_offset.py (camera rotation from optical flow vs IMU gyro).
+        // On the Dec 1 sea bags the camera stamps sit ~57 ms AFTER reception, so they cannot be capture times.
+        double time_offset = 0.0;
 
         // ---- front end (2026-10-01 bench: thesis_vio/scripts/frontend_bench.py) ----------
         // Every default reproduces the original behaviour, so an arm changes only what it sets.
@@ -179,6 +185,9 @@ public:
         // bench (Spearman 0.73-0.97 vs ~0.5 for reprojection); at 0.3 it cost ~1% of good
         // clear-water measurements and cut semi bad measurements to ~3%.
         double gate_max_gyro_deg = 0.0;
+        // reject pairs whose image stamps are closer than this (s): bunched / laggy camera stamps make
+        // velocity = image motion / dt unreliable. 0 disables.
+        double gate_min_dt = 0.0;
     };
 
     struct Diagnostics
@@ -344,6 +353,8 @@ private:
     double measurement_t_prev_ = 0.0;   ///< image stamps the measurement spans, for the CSV
     double measurement_t_curr_ = 0.0;
     std::ofstream debug_csv_;
+    std::ofstream features_csv_;
+    double feature_stamp_ = 0.0;
 
     /// One row per measurement that came out of PnP, accepted or not. `pred` is null for
     /// rows rejected before the state was consulted (the quality gate needs no state).
@@ -476,6 +487,7 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
     declared("visual.gate_max_speed", params_.gate_max_speed);
     declared("visual.gate_max_residual", params_.gate_max_residual);
     declared("visual.debug_csv", params_.debug_csv);
+    declared("visual.debug_features", params_.debug_features);
     // Previously hard-coded (never read from parameters); declared so they can be swept.
     declared("visual.klt_window", params_.klt_window);
     declared("visual.klt_pyramid_levels", params_.klt_pyramid_levels);
@@ -487,7 +499,9 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
     declared("visual.sonar_seed_min_gradient", params_.sonar_seed_min_gradient);
     declared("visual.sonar_seed_max", params_.sonar_seed_max);
     declared("visual.gate_max_gyro_deg", params_.gate_max_gyro_deg);
+    declared("visual.gate_min_dt", params_.gate_min_dt);
     declared("visual.max_image_age", params_.max_image_age);
+    declared("visual.time_offset", params_.time_offset);
     if (params_.front_end != "gftt" && params_.front_end != "gftt_mask" &&
         params_.front_end != "sonar_klt")
     {
@@ -525,6 +539,11 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
         debug_csv_ << "t_prev,t_curr,dt,tracked,depth,inliers,inlier_ratio,reproj_px,"
                       "sharpness,contrast,vx,vy,vz,speed,px,py,pz,residual,accepted,reason,gyro_deg\n";
     }
+    if (params_.enabled && !params_.debug_features.empty())
+    {
+        features_csv_.open(params_.debug_features);
+        features_csv_ << "t_curr,u_prev,v_prev,u_curr,v_curr,z,status,image_scale\n";
+    }
     RCLCPP_INFO(node.get_logger(),
                 "VisualFusion gate=%s  min_inliers=%d  min_ratio=%.2f  max_reproj=%.2f px  "
                 "min_sharp=%.1f  min_contrast=%.1f  max_speed=%.2f  max_residual=%.2f  "
@@ -559,6 +578,15 @@ inline void VisualFusion::push_image(const sensor_msgs::msg::Image &msg)
     std::lock_guard<std::mutex> lock(image_mutex_);
     diagnostics_.frames_received++;
     pending_images_.push_back(msg);
+    if (params_.time_offset != 0.0)
+    {
+        // shift the stamp to the capture time once, here; every later use reads header.stamp
+        auto &stamp = pending_images_.back().header.stamp;
+        const int64_t ns = static_cast<int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec +
+                           static_cast<int64_t>(std::llround(params_.time_offset * 1e9));
+        stamp.sec = static_cast<int32_t>(ns / 1000000000LL);
+        stamp.nanosec = static_cast<uint32_t>(ns % 1000000000LL);
+    }
 
     // The camera can outrun the sonar scan rate; keeping a short queue bounds memory and
     // guarantees the frame used is close in time to the scan being processed.
@@ -752,6 +780,8 @@ inline bool VisualFusion::estimate_motion(const TrackResult &tracks,
     // frame. Depth from sonar is what makes the translation metric.
     std::vector<cv::Point3f> object_points;
     std::vector<cv::Point2f> image_points;
+    std::vector<int> track_index;      // debug_features: track of each PnP point
+    std::vector<float> track_depth(tracks.previous.size(), -1.0f);
 
     const visual_frontend::Intrinsics k = scaled_intrinsics();
     const double fx = k.fx;
@@ -766,6 +796,8 @@ inline bool VisualFusion::estimate_motion(const TrackResult &tracks,
             // Exact: the feature IS a sonar return.
             object_points.push_back(tracks.previous_xyz[i]);
             image_points.push_back(tracks.current[i]);
+            track_index.push_back(static_cast<int>(i));
+            track_depth[i] = tracks.previous_xyz[i].z;
             continue;
         }
         const std::optional<double> depth =
@@ -782,11 +814,23 @@ inline bool VisualFusion::estimate_motion(const TrackResult &tracks,
         object_points.emplace_back(static_cast<float>(x), static_cast<float>(y),
                                    static_cast<float>(z));
         image_points.push_back(tracks.current[i]);
+        track_index.push_back(static_cast<int>(i));
+        track_depth[i] = static_cast<float>(z);
     }
 
     diagnostics_.last_depth_features = static_cast<int>(object_points.size());
     if (static_cast<int>(object_points.size()) < params_.min_depth_features)
     {
+        if (features_csv_.is_open())
+        {
+            for (std::size_t i = 0; i < tracks.previous.size(); ++i)
+                features_csv_ << std::fixed << std::setprecision(6) << feature_stamp_ << ','
+                              << std::setprecision(2) << tracks.previous[i].x << ',' << tracks.previous[i].y << ','
+                              << tracks.current[i].x << ',' << tracks.current[i].y << ','
+                              << std::setprecision(3) << track_depth[i] << ','
+                              << (track_depth[i] > 0 ? 0 : -1) << ',' << params_.image_scale << '\n';
+            features_csv_.flush();
+        }
         diagnostics_.rejected_few_depth++;
         return false;
     }
@@ -805,6 +849,20 @@ inline bool VisualFusion::estimate_motion(const TrackResult &tracks,
         inlier_indices, cv::SOLVEPNP_ITERATIVE);
 
     inliers = static_cast<int>(inlier_indices.size());
+    if (features_csv_.is_open())
+    {
+        std::vector<int> status(tracks.previous.size(), -1);
+        for (std::size_t j = 0; j < track_index.size(); ++j) status[track_index[j]] = 0;
+        if (solved)
+            for (int idx : inlier_indices) status[track_index[idx]] = 1;
+        for (std::size_t i = 0; i < tracks.previous.size(); ++i)
+            features_csv_ << std::fixed << std::setprecision(6) << feature_stamp_ << ','
+                          << std::setprecision(2) << tracks.previous[i].x << ',' << tracks.previous[i].y << ','
+                          << tracks.current[i].x << ',' << tracks.current[i].y << ','
+                          << std::setprecision(3) << track_depth[i] << ',' << status[i] << ','
+                          << params_.image_scale << '\n';
+        features_csv_.flush();
+    }
     if (!solved || inliers < params_.min_depth_features)
     {
         diagnostics_.rejected_pose_failed++;
@@ -989,6 +1047,7 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
     const visual_frontend::Projection &depth_projection =
         use_previous_depth ? previous.projection : current_projection;
 
+    feature_stamp_ = stamp;
     const TrackResult tracks = track(previous.gray, gray, depth_projection);
     diagnostics_.last_tracked_features = static_cast<int>(tracks.previous.size());
 
@@ -1062,7 +1121,11 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
     {
         const Diagnostics &d = diagnostics_;
         const char *reason = nullptr;
-        if (inliers < params_.gate_min_inliers)
+        if (params_.gate_min_dt > 0.0 && dt < params_.gate_min_dt)
+        {
+            reason = "dt";
+        }
+        else if (inliers < params_.gate_min_inliers)
         {
             diagnostics_.rejected_q_inliers++; reason = "inliers";
         }
