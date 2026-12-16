@@ -41,36 +41,4 @@ inline geometry_msgs::msg::TransformStamped make_odometry_transform(
     return transform;
 }
 
-inline nav_msgs::msg::Odometry in_world_frame(
-    nav_msgs::msg::Odometry odometry,
-    const geometry_msgs::msg::TransformStamped &world_from_local)
-{
-    const auto &t = world_from_local.transform.translation;
-    const auto &q = world_from_local.transform.rotation;
-    const Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
-    auto &pose = odometry.pose.pose;
-    const Eigen::Vector3d position = rotation * Eigen::Vector3d(
-        pose.position.x, pose.position.y, pose.position.z) +
-        Eigen::Vector3d(t.x, t.y, t.z);
-    const auto &r = pose.orientation;
-    const Eigen::Quaterniond orientation =
-        (rotation * Eigen::Quaterniond(r.w, r.x, r.y, r.z)).normalized();
-    pose.position.x = position.x();
-    pose.position.y = position.y();
-    pose.position.z = position.z();
-    pose.orientation.x = orientation.x();
-    pose.orientation.y = orientation.y();
-    pose.orientation.z = orientation.z();
-    pose.orientation.w = orientation.w();
-    odometry.header.frame_id = world_from_local.header.frame_id;
-
-    using PoseCovariance = Eigen::Matrix<double, 6, 6, Eigen::RowMajor>;
-    PoseCovariance axes = PoseCovariance::Zero();
-    axes.topLeftCorner<3, 3>() = rotation.toRotationMatrix();
-    axes.bottomRightCorner<3, 3>() = axes.topLeftCorner<3, 3>();
-    Eigen::Map<PoseCovariance> covariance(odometry.pose.covariance.data());
-    covariance = (axes * covariance * axes.transpose()).eval();
-    return odometry;
-}
-
 }  // namespace uwfl2

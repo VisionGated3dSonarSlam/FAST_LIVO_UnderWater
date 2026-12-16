@@ -112,16 +112,8 @@ public:
     bool dvl_enabled() const;
     bool pressure_enabled() const;
     bool mag_enabled() const;
-    bool mag_enu_alignment_applied() const;
-    std::optional<double> mag_enu_yaw() const;
-    double mag_declination_deg() const;
     double dvl_b_init_cov() const;
     double pressure_b_init_cov() const;
-
-    // Pressure measures depth along the world vertical axis, while the FAST-LIO
-    // state is expressed in camera_init. Store the static camera_init pose so the
-    // pressure model can project local sensor position onto world z.
-    void set_camera_init_pose_in_world(const V3D &t, const M3D &R);
 
     void initialize_pressure_reference_pose(const state_ikfom &state);
 
@@ -188,9 +180,8 @@ private:
 
     bool dvl_measurement_is_valid(const DvlLinearization &dvl) const;
 
-    Eigen::RowVector3d world_z_axis_in_camera_init() const;
 
-    double pressure_sensor_z_world(const state_ikfom &state) const;
+    double pressure_sensor_height(const state_ikfom &state) const;
 
     double pressure_prediction(const state_ikfom &state) const;
 
@@ -247,11 +238,10 @@ private:
     double dvl_b_init_cov_ = 1e-8;
     double pressure_cov_ = 1e4;
     double pressure_b_init_cov_ = 1e4;
-    V3D camera_init_T_in_world_ = V3D::Zero();
-    M3D camera_init_R_in_world_ = M3D::Identity();
+    V3D pressure_up_local_ = V3D::UnitZ();
     double pressure_fluid_density_ = 1025.0;
     double pressure_reference_pa_ = 0.0;
-    double pressure_reference_sensor_z_world_ = 0.0;
+    double pressure_reference_height_ = 0.0;
     static constexpr int kPressureReferenceSamples = 20;
     double pressure_init_sum_ = 0.0;
     int pressure_init_samples_collected_ = 0;
@@ -263,12 +253,11 @@ private:
     Eigen::Vector2d mag_expected_field_ = Eigen::Vector2d::Zero();
     V3D mag_hard_iron_ = V3D::Zero();
     M3D mag_sensor_to_body_ = M3D::Identity();
-    std::optional<double> mag_enu_yaw_;
-    double mag_declination_deg_ = 0.0;
-    double mag_last_enu_sample_time_ = -1.0;
-    double mag_enu_field_norm_ = 0.0;
-    V3D mag_enu_startup_sum_ = V3D::Zero();
-    int mag_enu_startup_count_ = 0;
+    std::optional<V3D> mag_horizontal_reference_;
+    double mag_last_sample_time_ = -1.0;
+    double mag_reference_field_norm_ = 0.0;
+    V3D mag_startup_sum_ = V3D::Zero();
+    int mag_startup_count_ = 0;
     static constexpr int kMagReferenceSamples = 20;
     V3D last_mag_raw_ = V3D::Zero();
     bool last_mag_raw_valid_ = false;

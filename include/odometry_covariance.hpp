@@ -17,7 +17,7 @@ struct RosPoseCovariance
     double minimum_eigenvalue = 0.0;
 };
 
-// IKFOM stores position error in the local/world frame and right attitude
+// IKFOM stores position error in the local map frame and right attitude
 // error in the body tangent. ROS pose covariance uses [x,y,z,rx,ry,rz] in
 // the odometry header frame, so rotate the attitude error into that frame.
 template <typename Covariance>

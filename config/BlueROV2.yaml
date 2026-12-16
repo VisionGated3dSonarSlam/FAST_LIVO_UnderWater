@@ -51,7 +51,6 @@
       topic: /auv/imu/magnetic_field
       frequency: 150.0
       hard_iron_offset: [0.0, 0.0, 0.0] # T
-      declination_deg: 3.77
       expected_field_horizontal_down_t: [2.342e-5, 4.1299999999999994e-5] # [horizontal, down] in tesla
       covariance: 4.0e-12 # T^2, paired with the gyro covariance above
     mapping:
@@ -59,7 +58,6 @@
       filter_size_surf: 0.3
       filter_size_map: 0.3
       cube_side_length: 100.0
-      world_frame: enu
       map_file_path: ./test.pcd
     publish:
       corrected_map_enable: true

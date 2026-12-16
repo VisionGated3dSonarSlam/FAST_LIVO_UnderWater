@@ -52,14 +52,12 @@
       rotation: [0.0, 0.0, 0.0] # message is already in base_link FLU
       # For docking_station9_cropped_secondary_compass and pillars7_cropped_secondary_compass.
       hard_iron_offset: [3.317e-6, -9.576e-6, 0.0] # T, in the published sensor frame
-      declination_deg: 5.30 # east-positive, Trondheim
       covariance: 8.0e-12 # T^2
     mapping:
       max_iteration: 4
       filter_size_surf: 0.15
       filter_size_map: 0.15
       cube_side_length: 100.0
-      world_frame: enu
       map_file_path: ./test.pcd
     publish:
       corrected_map_enable: true

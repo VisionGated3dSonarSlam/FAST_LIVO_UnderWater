@@ -40,7 +40,6 @@
 #include <csignal>
 #include <chrono>
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -74,7 +73,6 @@
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <tf2_ros/static_transform_broadcaster.h>
-#include <tf2_msgs/msg/tf_message.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include "auxiliary_sensor_fusion.hpp"
@@ -111,7 +109,7 @@ float DET_RANGE = 300.0f;
 const float MOV_THRESHOLD = 1.5f;
 
 
-string map_file_path, lid_topic, imu_topic, world_frame;
+string map_file_path, lid_topic, imu_topic;
 
 double gyroscope_covariance = 0.1, accelerometer_covariance = 0.1;
 double gyroscope_bias_covariance = 0.0001, accelerometer_bias_covariance = 0.0001;
@@ -317,7 +315,7 @@ std::size_t map_incremental()
     for (int i = 0; i < feats_down_size; i++)
     {
         if (sonar_adaptive_registration && !point_selected_surf[i]) continue;
-        /* transform to world frame */
+        /* transform to the local map frame */
         pointBodyToWorld(&(feats_down_body->points[i]), &(feats_down_world->points[i]));
         /* decide if need add to map */
         if (!Nearest_Points[i].empty() && flg_EKF_inited)
@@ -731,7 +729,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         PointType &point_body  = feats_down_body->points[i]; 
         PointType &point_world = feats_down_world->points[i]; 
 
-        /* transform to world frame */
+        /* transform to the local map frame */
         V3D p_body(point_body.x, point_body.y, point_body.z);
         V3D p_global(s.rot * (s.offset_R_L_I*p_body + s.offset_T_L_I) + s.pos);
         point_world.x = p_global(0);
@@ -881,15 +879,6 @@ public:
         sensor_options.callback_group = sensor_callback_group_;
         rclcpp::SubscriptionOptions lidar_options;
         lidar_options.callback_group = lidar_callback_group_;
-
-        auto tf_qos = rclcpp::QoS(rclcpp::KeepLast(1000));
-        tf_qos.best_effort();
-        initial_pose_tf_sub_ = this->create_subscription<tf2_msgs::msg::TFMessage>(
-            "/tf", tf_qos,
-            [this](tf2_msgs::msg::TFMessage::ConstSharedPtr message) {
-                initial_pose_tf_callback(*message);
-            },
-            sensor_options);
 
         if (lid_topic.empty())
         {
@@ -1086,288 +1075,6 @@ public:
 
 private:
 
-    static std::string normalized_frame_id(std::string frame)
-    {
-        while (!frame.empty() && frame.front() == '/') frame.erase(frame.begin());
-        return frame;
-    }
-
-    void note_initial_pose_input_locked(double acquisition_time)
-    {
-        const auto now = std::chrono::steady_clock::now();
-        if (!initial_pose_wait_started_)
-        {
-            initial_pose_wait_started_ = true;
-            initial_pose_wait_start_wall_ = now;
-            initial_pose_first_sensor_time_ = acquisition_time;
-            initial_pose_latest_sensor_time_ = acquisition_time;
-        }
-        else if (std::isfinite(acquisition_time))
-        {
-            if (!std::isfinite(initial_pose_first_sensor_time_))
-                initial_pose_first_sensor_time_ = acquisition_time;
-            initial_pose_latest_sensor_time_ = std::max(
-                initial_pose_latest_sensor_time_, acquisition_time);
-        }
-    }
-
-    void note_initial_pose_input(double acquisition_time)
-    {
-        std::lock_guard<std::mutex> lock(initial_pose_mutex_);
-        note_initial_pose_input_locked(acquisition_time);
-    }
-
-    void finalize_initial_world_pose_locked(
-        const V3D &translation, const Eigen::Quaterniond &orientation,
-        bool fallback)
-    {
-        Eigen::Quaterniond normalized = orientation;
-        normalized.normalize();
-
-        geometry_msgs::msg::TransformStamped world_to_camera_init;
-        world_to_camera_init.header.stamp = this->get_clock()->now();
-        world_to_camera_init.header.frame_id = world_frame;
-        world_to_camera_init.child_frame_id = "camera_init";
-        world_to_camera_init.transform.translation.x = translation.x();
-        world_to_camera_init.transform.translation.y = translation.y();
-        world_to_camera_init.transform.translation.z = translation.z();
-        world_to_camera_init.transform.rotation.x = normalized.x();
-        world_to_camera_init.transform.rotation.y = normalized.y();
-        world_to_camera_init.transform.rotation.z = normalized.z();
-        world_to_camera_init.transform.rotation.w = normalized.w();
-        world_from_local_ = world_to_camera_init;
-        initial_world_pose_ready_ = true;
-        if (aux_fusion_.mag_enabled())
-        {
-            // Local mapping is already running. The external pose provides
-            // only the translation, and the compass will supply the yaw.
-            if (fallback)
-                RCLCPP_INFO(this->get_logger(), "Using a zero origin for magnetic ENU alignment.");
-            else
-                RCLCPP_INFO(this->get_logger(), "Using the external TF origin for magnetic ENU alignment.");
-            return;
-        }
-        static_tf_broadcaster_->sendTransform(world_to_camera_init);
-        world_tf_available_ = true;
-
-        level_initial_frame_ = fallback && world_frame == "enu";
-        p_imu->set_level_initial_frame(level_initial_frame_);
-
-        // Pressure is evaluated in World vertical, so it needs the same
-        // camera_init pose selected for the static transform.
-        aux_fusion_.set_camera_init_pose_in_world(
-            translation, normalized.toRotationMatrix());
-
-        if (fallback)
-        {
-            RCLCPP_WARN(this->get_logger(),
-                        "No reliable 20-distinct-sample '%s' -> 'base_link' TF "
-                        "initialization was available. Using an identity "
-                        "%s -> camera_init pose.",
-                        world_frame.c_str(),
-                        world_frame.c_str());
-        }
-        else
-        {
-            RCLCPP_INFO(this->get_logger(),
-                        "Initialized %s -> camera_init from %zu '%s' -> "
-                        "'base_link' TF samples: translation [%.6f, %.6f, %.6f], "
-                        "quaternion [%.6f, %.6f, %.6f, %.6f].",
-                        world_frame.c_str(), initial_pose_sample_count_,
-                        world_frame.c_str(),
-                        translation.x(), translation.y(), translation.z(),
-                        normalized.x(), normalized.y(), normalized.z(), normalized.w());
-        }
-    }
-
-    void initial_pose_tf_callback(const tf2_msgs::msg::TFMessage &message)
-    {
-        std::lock_guard<std::mutex> lock(initial_pose_mutex_);
-        if (initial_world_pose_ready_) return;
-        // Magnetic ENU alignment owns the world-frame orientation. External
-        // world->base_link samples may still provide the initial translation
-        // and may be used for outlier rejection, but their orientation must
-        // not become a second attitude anchor.
-
-        for (const auto &transform : message.transforms)
-        {
-            const double stamp = get_time_sec(transform.header.stamp);
-            note_initial_pose_input_locked(stamp);
-            if (normalized_frame_id(transform.header.frame_id) !=
-                    normalized_frame_id(world_frame) ||
-                normalized_frame_id(transform.child_frame_id) != "base_link")
-                continue;
-
-            const auto &p = transform.transform.translation;
-            const auto &r = transform.transform.rotation;
-            const V3D translation(p.x, p.y, p.z);
-            Eigen::Quaterniond orientation(r.w, r.x, r.y, r.z);
-            if (!translation.allFinite() || !orientation.coeffs().allFinite() ||
-                orientation.norm() <= 1e-12)
-                continue;
-
-            orientation.normalize();
-            ++initial_pose_raw_sample_count_;
-
-            if (!initial_pose_samples_.empty())
-            {
-                const auto &last = initial_pose_samples_.back();
-                const V3D last_translation(last[0], last[1], last[2]);
-                Eigen::Quaterniond last_orientation(
-                    last[6], last[3], last[4], last[5]);
-                last_orientation.normalize();
-                const double angular_distance = 2.0 * std::acos(std::clamp(
-                    std::abs(last_orientation.dot(orientation)), 0.0, 1.0));
-                if ((translation - last_translation).norm() <=
-                        kInitialPoseDuplicateTranslation &&
-                    angular_distance <= kInitialPoseDuplicateAngle)
-                {
-                    ++initial_pose_repeated_sample_count_;
-                    continue;
-                }
-            }
-
-            initial_pose_samples_.push_back({
-                translation.x(), translation.y(), translation.z(),
-                orientation.x(), orientation.y(), orientation.z(), orientation.w()});
-            if (initial_pose_samples_.size() < kInitialPoseSampleCount) continue;
-
-            const std::size_t sample_count = initial_pose_samples_.size();
-            std::vector<std::size_t> best_inliers;
-            double best_cost = std::numeric_limits<double>::infinity();
-            for (std::size_t candidate = 0; candidate < sample_count; ++candidate)
-            {
-                const auto &candidate_sample = initial_pose_samples_[candidate];
-                const V3D candidate_translation(
-                    candidate_sample[0], candidate_sample[1], candidate_sample[2]);
-                const Eigen::Quaterniond candidate_orientation(
-                    candidate_sample[6], candidate_sample[3],
-                    candidate_sample[4], candidate_sample[5]);
-                std::vector<std::size_t> inliers;
-                double cost = 0.0;
-                for (std::size_t index = 0; index < sample_count; ++index)
-                {
-                    const auto &sample = initial_pose_samples_[index];
-                    const V3D sample_translation(sample[0], sample[1], sample[2]);
-                    const Eigen::Quaterniond sample_orientation(
-                        sample[6], sample[3], sample[4], sample[5]);
-                    const double translation_distance =
-                        (sample_translation - candidate_translation).norm();
-                    const double angular_distance = 2.0 * std::acos(std::clamp(
-                        std::abs(candidate_orientation.dot(sample_orientation)),
-                        0.0, 1.0));
-                    if (translation_distance <= kInitialPoseInlierTranslation &&
-                        angular_distance <= kInitialPoseInlierAngle)
-                    {
-                        inliers.push_back(index);
-                        cost += translation_distance / kInitialPoseInlierTranslation +
-                                angular_distance / kInitialPoseInlierAngle;
-                    }
-                }
-                if (inliers.size() > best_inliers.size() ||
-                    (inliers.size() == best_inliers.size() && cost < best_cost))
-                {
-                    best_inliers = std::move(inliers);
-                    best_cost = cost;
-                }
-            }
-
-            const std::size_t minimum_consensus =
-                (7 * sample_count + 9) / 10;  // ceil(70 percent)
-            if (best_inliers.size() < minimum_consensus) continue;
-
-            V3D robust_translation = V3D::Zero();
-            Eigen::Matrix4d quaternion_outer = Eigen::Matrix4d::Zero();
-            for (const std::size_t index : best_inliers)
-            {
-                const auto &sample = initial_pose_samples_[index];
-                robust_translation += V3D(sample[0], sample[1], sample[2]);
-                const Eigen::Vector4d quaternion(
-                    sample[3], sample[4], sample[5], sample[6]);
-                quaternion_outer += quaternion * quaternion.transpose();
-            }
-            robust_translation /= static_cast<double>(best_inliers.size());
-
-            // Weiszfeld iterations form a true 3-D geometric median instead
-            // of independently mixing x/y/z component medians.
-            for (int iteration = 0; iteration < 20; ++iteration)
-            {
-                V3D weighted_sum = V3D::Zero();
-                double weight_sum = 0.0;
-                for (const std::size_t index : best_inliers)
-                {
-                    const auto &sample = initial_pose_samples_[index];
-                    const V3D point(sample[0], sample[1], sample[2]);
-                    const double distance = (point - robust_translation).norm();
-                    const double weight = 1.0 / std::max(distance, 1e-6);
-                    weighted_sum += weight * point;
-                    weight_sum += weight;
-                }
-                const V3D next = weighted_sum / weight_sum;
-                if ((next - robust_translation).norm() < 1e-9) break;
-                robust_translation = next;
-            }
-
-            Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> solver(
-                quaternion_outer);
-            if (solver.info() != Eigen::Success) continue;
-            Eigen::Quaterniond mean_orientation;
-            mean_orientation.coeffs() = solver.eigenvectors().col(3);
-            initial_pose_sample_count_ = best_inliers.size();
-            RCLCPP_INFO(this->get_logger(),
-                        "Initial TF filtering: %zu raw, %zu repeated, %zu "
-                        "distinct, %zu consensus inliers.",
-                        initial_pose_raw_sample_count_,
-                        initial_pose_repeated_sample_count_, sample_count,
-                        best_inliers.size());
-            finalize_initial_world_pose_locked(
-                robust_translation,
-                aux_fusion_.mag_enabled()
-                    ? Eigen::Quaterniond::Identity()
-                    : mean_orientation,
-                false);
-            return;
-        }
-    }
-
-    bool ensure_initial_world_pose()
-    {
-        std::lock_guard<std::mutex> lock(initial_pose_mutex_);
-        if (initial_world_pose_ready_) return true;
-        if (!initial_pose_wait_started_) return false;
-
-        const double sensor_elapsed =
-            std::isfinite(initial_pose_first_sensor_time_) &&
-                    std::isfinite(initial_pose_latest_sensor_time_)
-                ? initial_pose_latest_sensor_time_ - initial_pose_first_sensor_time_
-                : 0.0;
-        const double wall_elapsed = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - initial_pose_wait_start_wall_).count();
-        if (sensor_elapsed < kInitialPoseWaitSeconds &&
-            wall_elapsed < kInitialPoseWaitSeconds)
-            return aux_fusion_.mag_enabled();
-
-        finalize_initial_world_pose_locked(
-            V3D::Zero(), Eigen::Quaterniond::Identity(), true);
-        return true;
-    }
-
-    void publish_magnetic_world_transform(double acquisition_time)
-    {
-        if (!aux_fusion_.mag_enabled()) return;
-        const auto yaw = aux_fusion_.mag_enu_yaw();
-        if (!yaw) return;
-        std::lock_guard<std::mutex> lock(initial_pose_mutex_);
-        if (!initial_world_pose_ready_ || world_tf_available_) return;
-
-        const Eigen::Quaterniond rotation(Eigen::AngleAxisd(*yaw, V3D::UnitZ()));
-        world_from_local_.transform.rotation.z = rotation.z();
-        world_from_local_.transform.rotation.w = rotation.w();
-        world_from_local_.header.stamp = get_ros_time(acquisition_time);
-        static_tf_broadcaster_->sendTransform(world_from_local_);
-        world_tf_available_ = true;
-    }
-
     void enqueue_sonar(sensor_msgs::msg::PointCloud2::UniquePtr message)
     {
         const double header_timestamp = get_time_sec(message->header.stamp);
@@ -1388,7 +1095,6 @@ private:
                 "Could not inspect sonar point timing at %.9f: %s",
                 header_timestamp, error.what());
         }
-        note_initial_pose_input(acquisition_begin_time);
         input_buffers_.NoteSonarReceipt(acquisition_begin_time);
         {
             std::lock_guard<std::mutex> lock(sonar_ingress_mutex_);
@@ -1485,7 +1191,6 @@ private:
             );
             return;
         }
-        note_initial_pose_input(get_time_sec(msg->header.stamp));
         input_buffers_.PushImu(sensor_msgs::msg::Imu::ConstSharedPtr(std::move(msg)));
     }
 
@@ -1730,7 +1435,6 @@ private:
         this->declare_parameter<double>("mapping.filter_size_map", 0.5);
         this->declare_parameter<double>("mapping.cube_side_length", 200.0);
         this->declare_parameter<string>("mapping.map_file_path", "");
-        this->declare_parameter<string>("mapping.world_frame", "world");
         this->declare_parameter<bool>("loop_closure.enable", false);
         this->declare_parameter<string>("loop_closure.profile", "balanced");
         aux_fusion_.declare_parameters(*this);
@@ -1819,7 +1523,6 @@ private:
                                        filter_size_map_min, 0.5);
         this->get_parameter_or<double>("mapping.cube_side_length", cube_len, 200.0);
         this->get_parameter_or<string>("mapping.map_file_path", map_file_path, "");
-        this->get_parameter_or<string>("mapping.world_frame", world_frame, "world");
         LASER_POINT_COV_XY = std::max(1e-12, LASER_POINT_COV_XY);
         LASER_POINT_COV_Z = std::max(1e-12, LASER_POINT_COV_Z);
         imu_orientation_cov = std::max(1e-12, imu_orientation_cov);
@@ -1889,13 +1592,7 @@ private:
             initial_gravity_estimate = G_m_s2;
         }
         aux_fusion_.load_parameters(*this);
-        if (aux_fusion_.mag_enabled())
-        {
-            level_initial_frame_ = true;
-            p_imu->set_level_initial_frame(true);
-            // Heading and the world origin leave relative pressure depth invariant.
-            aux_fusion_.set_camera_init_pose_in_world(V3D::Zero(), M3D::Identity());
-        }
+        p_imu->set_level_initial_frame(aux_fusion_.mag_enabled());
         auxiliary_fusion_enabled = aux_fusion_.dvl_enabled() ||
                                    aux_fusion_.pressure_enabled() ||
                                    aux_fusion_.mag_enabled();
@@ -2061,18 +1758,8 @@ private:
     void publish_local_odometry(const nav_msgs::msg::Odometry &odometry)
     {
         local_odometry_pub_->publish(odometry);
+        pubOdomAftMapped_->publish(odometry);
         tf_broadcaster_->sendTransform(uwfl2::make_odometry_transform(odometry));
-
-        geometry_msgs::msg::TransformStamped world_from_local;
-        {
-            std::lock_guard<std::mutex> lock(initial_pose_mutex_);
-            if (!world_tf_available_ ||
-                (aux_fusion_.mag_enabled() &&
-                 get_time_sec(odometry.header.stamp) < get_time_sec(world_from_local_.header.stamp)))
-                return;
-            world_from_local = world_from_local_;
-        }
-        pubOdomAftMapped_->publish(uwfl2::in_world_frame(odometry, world_from_local));
     }
 
     void publish_corrected_odometry()
@@ -2414,12 +2101,6 @@ private:
         add("dvl_recently_fused", dvl_ok ? "true" : "false");
         add("pressure_received", aux_fusion_.pressure_enabled() && available(aux.pressure_stamp, 2.0 * aux.pressure_timeout) ? "true" : "false");
         add("magnetometer_received", aux_fusion_.mag_enabled() && available(aux.magnetometer_stamp, 2.0 * aux.magnetometer_timeout) ? "true" : "false");
-        add("magnetometer_enu_alignment_enabled",
-            aux_fusion_.mag_enabled() ? "true" : "false");
-        add("magnetometer_enu_alignment_applied",
-            aux_fusion_.mag_enu_alignment_applied() ? "true" : "false");
-        add("magnetometer_declination_deg",
-            std::to_string(aux_fusion_.mag_declination_deg()));
         add("state_timestamp", std::to_string(frontier));
         add("latest_imu_timestamp", std::to_string(imu_stamp));
         add("latest_sonar_timestamp", std::to_string(sonar_stamp));
@@ -2628,7 +2309,6 @@ private:
     void timer_callback()
     {
         processing_stage_.store(1, std::memory_order_relaxed);
-        if (!ensure_initial_world_pose()) return;
         try_commit_loop_correction();
         if (provisional_map_reset_requested_)
         {
@@ -2787,10 +2467,10 @@ private:
                     {
                         const auto &window = observations[event.index].samples;
                         const bool orientation = !aux_fusion_.mag_enabled() &&
-                            apply_imu_orientation_update(window.back(), filter, level_initial_frame_);
+                            apply_imu_orientation_update(window.back(), filter, p_imu->HasFixedGravityDirection());
                         const bool tilt = apply_accel_attitude_update(
                             window, filter,
-                            level_initial_frame_,
+                            p_imu->HasFixedGravityDirection(),
                             p_imu->AccelerationScale(), accel_bias_observer_.bias());
                         ++imu_observation_count_;
                         return orientation || tilt;
@@ -2824,7 +2504,6 @@ private:
                 aux_fusion_.warn_timeouts(*this, Measures.lidar_end_time);
             input_buffers_.last_processed_time = Measures.lidar_end_time;
             update_state_outputs();
-            publish_magnetic_world_transform(Measures.lidar_end_time);
             processing_stage_.store(4, std::memory_order_relaxed);
 
             if (imu_only_measure)
@@ -3337,29 +3016,6 @@ private:
             return;
         }
 
-        geometry_msgs::msg::TransformStamped world_from_local;
-        {
-            std::lock_guard<std::mutex> lock(initial_pose_mutex_);
-            if (!world_tf_available_)
-            {
-                return;
-            }
-            world_from_local = world_from_local_;
-        }
-        const auto &rotation_message = world_from_local.transform.rotation;
-        Eigen::Quaterniond world_rotation(
-            rotation_message.w, rotation_message.x,
-            rotation_message.y, rotation_message.z);
-        if (world_rotation.norm() <= 0.0 || !world_rotation.coeffs().allFinite())
-        {
-            return;
-        }
-        world_rotation.normalize();
-        const auto &translation_message = world_from_local.transform.translation;
-        const V3D world_translation(
-            translation_message.x, translation_message.y,
-            translation_message.z);
-
         MappingScanQueue scans;
         double newest_timestamp = 0.0;
         {
@@ -3397,17 +3053,15 @@ private:
             }
             for (const auto &source : *scan.points_world)
             {
-                const V3D point_world =
-                    world_rotation * V3D(source.x, source.y, source.z) +
-                    world_translation;
-                if (!point_world.allFinite())
+                if (!std::isfinite(source.x) || !std::isfinite(source.y) ||
+                    !std::isfinite(source.z))
                 {
                     continue;
                 }
                 PointType point;
-                point.x = static_cast<float>(point_world.x());
-                point.y = static_cast<float>(point_world.y());
-                point.z = static_cast<float>(point_world.z());
+                point.x = source.x;
+                point.y = source.y;
+                point.z = source.z;
                 point.intensity = source.intensity;
                 point.normal_x = point.normal_y = point.normal_z = 0.0F;
                 point.curvature = 0.0F;
@@ -3434,7 +3088,7 @@ private:
 
         sensor_msgs::msg::PointCloud2 message;
         pcl::toROSMsg(output, message);
-        message.header.frame_id = world_from_local.header.frame_id;
+        message.header.frame_id = "camera_init";
         message.header.stamp = rclcpp::Time(
             static_cast<std::int64_t>(std::llround(newest_timestamp * 1e9)),
             RCL_ROS_TIME);
@@ -4719,7 +4373,6 @@ private:
         loop_markers_pub_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl_pc_;
-    rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr initial_pose_tf_sub_;
     rclcpp::CallbackGroup::SharedPtr sensor_callback_group_;
     rclcpp::CallbackGroup::SharedPtr dvl_callback_group_;
     rclcpp::CallbackGroup::SharedPtr pressure_callback_group_;
@@ -4730,28 +4383,7 @@ private:
 
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
-    static constexpr std::size_t kInitialPoseSampleCount = 20;
-    static constexpr double kInitialPoseWaitSeconds = 5.0;
-    static constexpr double kInitialPoseDuplicateTranslation = 1e-7;
-    static constexpr double kInitialPoseDuplicateAngle = 1e-6;
-    static constexpr double kInitialPoseInlierTranslation = 1.0;
-    static constexpr double kInitialPoseInlierAngle =
-        0.2617993877991494;  // 15 degrees
-    std::mutex initial_pose_mutex_;
-    bool initial_world_pose_ready_ = false;
-    bool world_tf_available_ = false;
-    bool level_initial_frame_ = false;
     uwfl2::AccelerometerBiasObserver accel_bias_observer_;
-    bool initial_pose_wait_started_ = false;
-    std::chrono::steady_clock::time_point initial_pose_wait_start_wall_{};
-    double initial_pose_first_sensor_time_ =
-        std::numeric_limits<double>::quiet_NaN();
-    double initial_pose_latest_sensor_time_ =
-        std::numeric_limits<double>::quiet_NaN();
-    std::size_t initial_pose_sample_count_ = 0;
-    std::size_t initial_pose_raw_sample_count_ = 0;
-    std::size_t initial_pose_repeated_sample_count_ = 0;
-    std::vector<std::array<double, 7>> initial_pose_samples_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr corrected_map_timer_;
     rclcpp::TimerBase::SharedPtr recent_cloud_timer_;
@@ -4783,7 +4415,6 @@ private:
     double latest_corrected_map_sensor_time_ = 0.0;
     uwfl2::CorrectedMapDisplayVoxels corrected_map_display_voxels_{0.15};
     MainEkf odometry_prediction_kf_;
-    geometry_msgs::msg::TransformStamped world_from_local_;
     Eigen::Matrix<double, process_noise_ikfom::DOF,
                   process_noise_ikfom::DOF> odometry_prediction_Q_ =
         process_noise_cov();

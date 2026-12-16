@@ -50,7 +50,6 @@
       filter_size_surf: 0.3
       filter_size_map: 0.3
       cube_side_length: 60.0
-      world_frame: World
       map_file_path: ./test.pcd
     publish:
       corrected_map_enable: true

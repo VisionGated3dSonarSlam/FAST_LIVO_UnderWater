@@ -68,10 +68,6 @@
       # hard_iron_offset: [0.0, 0.0, 0.0] # T, for bags with the correction already applied
       # hard_iron_offset: [0.0, -1.47e-5, 0.0] # T, original uncorrected final_error_horz only
       hard_iron_offset: [3.317e-6, -9.576e-6, 0.0] # T, October secondary compass (use 2 Hz)
-      # # La Speizia
-      # declination_deg: 3.77
-      # Trondheim
-      declination_deg: 5.30
       expected_field_horizontal_down_t: [2.342e-5, 4.1299999999999994e-5] # [horizontal, down] in tesla
       covariance: 8.0e-12 # T^2
     mapping:
@@ -79,7 +75,6 @@
       filter_size_surf: 0.15 # m, SINTEF
       filter_size_map: 0.15 # m, SINTEF
       cube_side_length: 100.0
-      world_frame: enu
       map_file_path: ./test.pcd
     publish:
       corrected_map_enable: true
