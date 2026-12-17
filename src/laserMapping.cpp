@@ -1616,8 +1616,11 @@ private:
                               Measures.imu.back()->angular_velocity.z);
                 Eigen::VectorXd visual_residual;
                 Eigen::MatrixXd visual_H, visual_R;
-                if (visual_fusion_.build_update(kf.get_x(), raw_gyro,
-                                                visual_residual, visual_H, visual_R))
+                const bool visual_ok = visual_fusion_.reprojection_mode()
+                    ? visual_fusion_.build_reprojection_update(kf, visual_residual, visual_H, visual_R)
+                    : visual_fusion_.build_update(kf.get_x(), raw_gyro,
+                                                  visual_residual, visual_H, visual_R);
+                if (visual_ok)
                 {
                     aux_fusion_.apply_external_update(visual_residual, visual_H, visual_R, kf);
                 }
@@ -1628,6 +1631,9 @@ private:
             const double lidar_update_cov =
                 auxiliary_fusion_enabled ? 1.0 : LASER_POINT_COV_XY;
             kf.update_iterated_dyn_share_modified(lidar_update_cov, solve_H_time);
+            // tight visual mode: the pose after this scan's full update becomes the clone that
+            // the next image's features are reprojected from (no-op in velocity mode)
+            if (visual_fusion_.enabled()) visual_fusion_.clone_state(kf);
             update_state_outputs();
 
             double t_update_end = omp_get_wtime();

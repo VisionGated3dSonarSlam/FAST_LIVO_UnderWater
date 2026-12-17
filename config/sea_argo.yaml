@@ -200,6 +200,12 @@
             gate_max_speed: 2.0
             gate_max_gyro_deg: 0.75
             gate_min_dt: 0.0           # s; reject image pairs stamped closer than this (laggy camera), 0 = off
+            update_mode: "velocity"     # velocity (loose, default) | reprojection (tight, branch thesis/tight-visual)
+            reproj_sigma_px: 1.0        # tight: pixel noise per feature (tracking image px)
+            reproj_depth_sigma: 0.03    # tight: sonar depth noise of the previous-frame point [m]
+            reproj_chi2: 5.991          # tight: per-feature chi-square gate (2 dof, 95 %)
+            reproj_max_features: 80     # tight: features used per frame (evenly subsampled)
+            reproj_min_features: 10     # tight: fewer survivors -> no update
             gate_max_residual: 0.0
 
             # Camera was ~3 Hz in April against a ~6 Hz sonar, and its stamps may lag: loose timing.

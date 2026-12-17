@@ -20,6 +20,11 @@ MTK_BUILD_MANIFOLD(state_ikfom,
 ((S2, grav))
 ((vect3, b_dvl))
 ((vect1, b_pressure))
+// thesis/tight-visual: IMU pose cloned at the previous camera frame (stochastic cloning).
+// Constant under the dynamics (get_f / df_dx rows stay zero, no process noise), so the
+// filter carries its cross-covariance with the current state automatically.
+((vect3, clone_pos))
+((SO3, clone_rot))
 );
 
 MTK_BUILD_MANIFOLD(input_ikfom,
@@ -34,8 +39,10 @@ MTK_BUILD_MANIFOLD(process_noise_ikfom,
 ((vect3, nba))
 );
 
-static_assert(state_ikfom::DOF == 27,
-              "Underwater state must contain FAST-LIO2, DVL bias, and pressure bias only.");
+static_assert(state_ikfom::DOF == 33,
+              "Underwater state: FAST-LIO2, DVL bias, pressure bias, and the cloned camera-frame pose.");
+// error-state indices of the clone (after b_pressure at 26)
+constexpr int kCloneBasePos = 0, kCloneBaseRot = 3, kClonePos = 27, kCloneRot = 30;
 static_assert(process_noise_ikfom::DOF == 12,
               "Process noise must contain IMU and IMU-bias noise only.");
 

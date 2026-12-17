@@ -26,6 +26,7 @@
 // the update is unconditional, which is exactly the "always-on VIO" arm of the evaluation.
 
 #include <cmath>
+#include <cstdio>
 #include <deque>
 #include <mutex>
 #include <fstream>
@@ -48,6 +49,7 @@
 #include "common_lib.h"
 #include "use-ikfom.hpp"
 #include "visual_frontend.hpp"
+#include "visual_reprojection.hpp"
 
 class VisualFusion
 {
@@ -188,6 +190,19 @@ public:
         // reject pairs whose image stamps are closer than this (s): bunched / laggy camera stamps make
         // velocity = image motion / dt unreliable. 0 disables.
         double gate_min_dt = 0.0;
+
+        // ---- thesis/tight-visual (2026-12-14) -------------------------------------------
+        // update_mode:
+        //   "velocity"      PnP camera velocity -> one 3-row update (unchanged behaviour)
+        //   "reprojection"  every PnP inlier feature -> 2-row pixel residual against the
+        //                   current pose AND the pose cloned at the previous frame; per-feature
+        //                   chi-square test; noise from pixel sigma + sonar depth sigma.
+        std::string update_mode = "velocity";
+        double reproj_sigma_px = 1.0;       // tracking-image pixels (after image_scale)
+        double reproj_depth_sigma = 0.03;   // m, sonar depth of the previous-frame point
+        double reproj_chi2 = 5.991;         // per feature, 2 dof, 95 %
+        int reproj_max_features = 80;       // evenly subsampled above this
+        int reproj_min_features = 10;       // fewer survivors after chi2 -> no update
     };
 
     struct Diagnostics
@@ -294,6 +309,18 @@ public:
     /// Discard the current measurement once the update has consumed it.
     void clear_measurement() { has_measurement_ = false; }
 
+    bool reprojection_mode() const { return params_.update_mode == "reprojection"; }
+
+    /// Tight mode: per-feature reprojection residuals against the current pose and the clone.
+    bool build_reprojection_update(const Ekf &kf,
+                                   Eigen::VectorXd &residual_out,
+                                   Eigen::MatrixXd &H_out,
+                                   Eigen::MatrixXd &R_out);
+
+    /// Tight mode: call AFTER the sonar update of every scan. If this scan's image became the
+    /// new tracking anchor, copy pos/rot into the clone (state and covariance).
+    void clone_state(Ekf &kf);
+
 private:
     struct Frame
     {
@@ -348,6 +375,16 @@ private:
 
     // Measurement carried from take_measurement() to append_joint_measurement_rows().
     bool has_measurement_ = false;
+    // tight mode
+    std::vector<Eigen::Vector3d> meas_X_;   ///< PnP inliers: 3D point in the previous camera
+    std::vector<Eigen::Vector2d> meas_u_;   ///< ... and its pixel in the current image
+    bool anchor_pending_ = false;           ///< this scan's image is the new tracking anchor
+    double anchor_stamp_ = 0.0;
+    double scan_end_ = 0.0;
+    bool clone_valid_ = false;
+    M3D clone_Dr_ = M3D::Identity();        ///< body at the anchor image vs body at its scan end
+    V3D clone_Dp_ = V3D::Zero();
+    void body_at_image(const state_ikfom &x, double t_img, double t_scan, M3D &Dr, V3D &Dp) const;
     V3D measured_cam_velocity_ = V3D::Zero();  ///< camera-frame velocity, metres/second
     double measurement_dt_ = 0.0;
     double measurement_t_prev_ = 0.0;   ///< image stamps the measurement spans, for the CSV
@@ -500,6 +537,12 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
     declared("visual.sonar_seed_max", params_.sonar_seed_max);
     declared("visual.gate_max_gyro_deg", params_.gate_max_gyro_deg);
     declared("visual.gate_min_dt", params_.gate_min_dt);
+    declared("visual.update_mode", params_.update_mode);
+    declared("visual.reproj_sigma_px", params_.reproj_sigma_px);
+    declared("visual.reproj_depth_sigma", params_.reproj_depth_sigma);
+    declared("visual.reproj_chi2", params_.reproj_chi2);
+    declared("visual.reproj_max_features", params_.reproj_max_features);
+    declared("visual.reproj_min_features", params_.reproj_min_features);
     declared("visual.max_image_age", params_.max_image_age);
     declared("visual.time_offset", params_.time_offset);
     if (params_.front_end != "gftt" && params_.front_end != "gftt_mask" &&
@@ -868,6 +911,15 @@ inline bool VisualFusion::estimate_motion(const TrackResult &tracks,
         diagnostics_.rejected_pose_failed++;
         return false;
     }
+    meas_X_.clear();
+    meas_u_.clear();
+    for (int idx : inlier_indices)
+    {
+        const cv::Point3f &P = object_points[static_cast<std::size_t>(idx)];
+        const cv::Point2f &q = image_points[static_cast<std::size_t>(idx)];
+        meas_X_.emplace_back(P.x, P.y, P.z);
+        meas_u_.emplace_back(q.x, q.y);
+    }
 
     // Fit quality of the accepted solution: how well its own inliers reproject, and what share
     // of the depth-carrying features agreed with it. Both describe THIS measurement and are
@@ -1016,6 +1068,11 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
 
     diagnostics_.frames_processed++;
     compute_image_quality(raw_gray);
+    // Every decoded image becomes previous_frame_ below (all three branches), so the clone
+    // has to follow it at the end of this scan.
+    anchor_pending_ = true;
+    anchor_stamp_ = stamp;
+    scan_end_ = scan_end_time;
 
     // This scan's cloud, projected into this image. Kept with the frame so that, next scan,
     // the previous image's features can be given the depth of the scan they were seen with.
@@ -1272,6 +1329,118 @@ inline bool VisualFusion::build_update(const state_ikfom &state,
     residual_out = residual;
     H_out = H_vis;
     R_out = Eigen::MatrixXd::Identity(3, 3) * cov;
+    return true;
+}
+
+inline void VisualFusion::body_at_image(const state_ikfom &x, double t_img, double t_scan,
+                                        M3D &Dr, V3D &Dp) const
+{
+    // Pose of the body at the image stamp, expressed in the body at the scan end.
+    const double dt = t_scan - t_img;
+    const V3D bg(x.bg[0], x.bg[1], x.bg[2]);
+    Dr = M3D::Identity();
+    if (dt > 1e-4)
+    {
+        if (const auto R_img_scan = gyro_.integrate(t_img, t_scan, bg)) Dr = R_img_scan->transpose();
+    }
+    const V3D v_body = x.rot.toRotationMatrix().transpose() * V3D(x.vel[0], x.vel[1], x.vel[2]);
+    Dp = -v_body * dt;
+}
+
+inline void VisualFusion::clone_state(Ekf &kf)
+{
+    if (!params_.enabled || !reprojection_mode() || !anchor_pending_) return;
+    anchor_pending_ = false;
+    state_ikfom x = kf.get_x();
+    x.clone_pos = x.pos;
+    x.clone_rot = x.rot;
+    Ekf::cov P = kf.get_P();
+    // clone = [I 0; 0 I] * (pos, rot): copy rows, then columns (the corner follows).
+    P.block<3, state_ikfom::DOF>(kClonePos, 0) = P.block<3, state_ikfom::DOF>(kCloneBasePos, 0);
+    P.block<3, state_ikfom::DOF>(kCloneRot, 0) = P.block<3, state_ikfom::DOF>(kCloneBaseRot, 0);
+    P.block<state_ikfom::DOF, 3>(0, kClonePos) = P.block<state_ikfom::DOF, 3>(0, kCloneBasePos);
+    P.block<state_ikfom::DOF, 3>(0, kCloneRot) = P.block<state_ikfom::DOF, 3>(0, kCloneBaseRot);
+    P = 0.5 * (P + P.transpose()).eval();
+    body_at_image(x, anchor_stamp_, scan_end_, clone_Dr_, clone_Dp_);
+    kf.change_x(x);
+    kf.change_P(P);
+    clone_valid_ = true;
+}
+
+inline bool VisualFusion::build_reprojection_update(const Ekf &kf,
+                                                    Eigen::VectorXd &residual_out,
+                                                    Eigen::MatrixXd &H_out,
+                                                    Eigen::MatrixXd &R_out)
+{
+    if (!has_measurement_ || !clone_valid_ || meas_X_.empty()) return false;
+    namespace vr = visual_reprojection;
+    const state_ikfom x = kf.get_x();
+    const Ekf::cov P = kf.get_P();
+
+    const M3D R_body_sonar = x.offset_R_L_I.toRotationMatrix();
+    vr::Geometry g;
+    g.R_cam_body = params_.R_cam_sonar * R_body_sonar.transpose();
+    g.p_cam_body = x.offset_T_L_I - R_body_sonar * params_.R_cam_sonar.transpose() * params_.t_cam_sonar;
+    g.Dr0 = clone_Dr_;
+    g.Dp0 = clone_Dp_;
+    body_at_image(x, measurement_t_curr_, scan_end_, g.Dr1, g.Dp1);
+    const visual_frontend::Intrinsics k = scaled_intrinsics();
+    g.fx = k.fx; g.fy = k.fy; g.cx = k.cx; g.cy = k.cy;
+    const vr::Pose cur{x.rot.toRotationMatrix(), V3D(x.pos[0], x.pos[1], x.pos[2])};
+    const vr::Pose clone{x.clone_rot.toRotationMatrix(), V3D(x.clone_pos[0], x.clone_pos[1], x.clone_pos[2])};
+
+    // evenly subsample
+    const int n_all = static_cast<int>(meas_X_.size());
+    const int n_use = params_.reproj_max_features > 0 ? std::min(n_all, params_.reproj_max_features) : n_all;
+    std::vector<Eigen::VectorXd> rows_r;
+    std::vector<Eigen::MatrixXd> rows_H;
+    std::vector<Eigen::Matrix2d> rows_R;
+    int n_chi2 = 0, n_behind = 0;
+    double sq = 0.0;
+    for (int j = 0; j < n_use; ++j)
+    {
+        const int i = static_cast<int>(static_cast<long>(j) * n_all / n_use);
+        vr::FeatureLinearization f;
+        if (!vr::linearize(g, cur, clone, meas_X_[i], meas_u_[i], f)) { ++n_behind; continue; }
+        Eigen::MatrixXd H = Eigen::MatrixXd::Zero(2, state_ikfom::DOF);
+        H.block<2, 3>(0, kCloneBasePos) = f.J_pos;
+        H.block<2, 3>(0, kCloneBaseRot) = f.J_rot;
+        H.block<2, 3>(0, kClonePos) = f.J_clone_pos;
+        H.block<2, 3>(0, kCloneRot) = f.J_clone_rot;
+        const Eigen::Matrix2d Rf = vr::feature_covariance(f, meas_X_[i], params_.reproj_sigma_px,
+                                                          params_.reproj_depth_sigma, g.fx, g.fy);
+        const Eigen::Matrix2d S = H * P * H.transpose() + Rf;
+        const double m2 = f.residual.dot(S.ldlt().solve(f.residual));
+        if (!std::isfinite(m2) || (params_.reproj_chi2 > 0.0 && m2 > params_.reproj_chi2)) { ++n_chi2; continue; }
+        rows_r.push_back(f.residual);
+        rows_H.push_back(H);
+        rows_R.push_back(Rf);
+        sq += f.residual.squaredNorm();
+    }
+    const int m = static_cast<int>(rows_r.size());
+    // predicted camera velocity, only so the per-measurement CSV keeps its columns
+    const V3D v_pred = g.R_cam_body * (cur.R.transpose() * V3D(x.vel[0], x.vel[1], x.vel[2]));
+    char reason[64];
+    std::snprintf(reason, sizeof(reason), "tc n=%d/%d chi2=%d behind=%d", m, n_use, n_chi2, n_behind);
+    const double rms = m ? std::sqrt(sq / m) : 0.0;
+    diagnostics_.last_residual_norm = rms;
+    if (m < params_.reproj_min_features)
+    {
+        diagnostics_.rejected_residual++;
+        write_csv(false, reason, &v_pred, rms);
+        return false;
+    }
+    residual_out.resize(2 * m);
+    H_out.resize(2 * m, state_ikfom::DOF);
+    R_out = Eigen::MatrixXd::Zero(2 * m, 2 * m);
+    for (int i = 0; i < m; ++i)
+    {
+        residual_out.segment<2>(2 * i) = rows_r[i];
+        H_out.middleRows(2 * i, 2) = rows_H[i];
+        R_out.block<2, 2>(2 * i, 2 * i) = rows_R[i];
+    }
+    diagnostics_.updates_applied++;
+    write_csv(true, reason, &v_pred, rms);
     return true;
 }
 

@@ -1109,9 +1109,17 @@ private:
         {
             return;
         }
-        if (timestamp < last_timestamp_dvl_)
+        // A stamp a little older than the last one is sender jitter (the Dec 2 sea bags have hundreds of
+        // DVL/pressure stamps 10-50 ms backwards): drop that message. Only a jump back of more than
+        // kStampRestartJump (bag restarted / looped) resets the stream.
+        if (timestamp < last_timestamp_dvl_ - kStampRestartJump)
         {
             dvl_buffer_.clear();
+        }
+        else if (timestamp <= last_timestamp_dvl_)
+        {
+            ++dropped_backwards_stamps_;
+            return;
         }
         last_timestamp_dvl_ = timestamp;
         dvl_buffer_.push_back(msg);
@@ -1124,6 +1132,14 @@ private:
         if (last_timestamp_pressure_ >= 0.0 &&
             std::abs(timestamp - last_timestamp_pressure_) <= 1e-9)
         {
+            return;
+        }
+        if (last_timestamp_pressure_ >= 0.0 && timestamp <= last_timestamp_pressure_ &&
+            timestamp >= last_timestamp_pressure_ - kStampRestartJump)
+        {
+            // jitter, see dvl_callback. Before 2026-12-09 every such stamp RESET the pressure reference, which
+            // re-anchored depth to the current (drifted) z each time: height drifted away from the pressure.
+            ++dropped_backwards_stamps_;
             return;
         }
         if (timestamp < last_timestamp_pressure_)
@@ -1145,6 +1161,12 @@ private:
         if (last_timestamp_mag_ >= 0.0 &&
             std::abs(timestamp - last_timestamp_mag_) <= 1e-9)
         {
+            return;
+        }
+        if (last_timestamp_mag_ >= 0.0 && timestamp <= last_timestamp_mag_ &&
+            timestamp >= last_timestamp_mag_ - kStampRestartJump)
+        {
+            ++dropped_backwards_stamps_;
             return;
         }
         if (timestamp < last_timestamp_mag_)
@@ -1518,6 +1540,8 @@ private:
     bool dvl_enable_ = false;
     bool pressure_enable_ = false;
     bool mag_enable_ = false;
+    static constexpr double kStampRestartJump = 1.0;  // [s] backwards jump treated as a stream restart
+    std::size_t dropped_backwards_stamps_ = 0;
     std::string dvl_topic_ = "/auv/dvl";
     std::string pressure_topic_ = "/auv/pressure/scaled2";
     std::string mag_topic_ = "/auv/imu/magnetic_field";
