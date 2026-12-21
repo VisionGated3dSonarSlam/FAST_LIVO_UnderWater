@@ -203,6 +203,14 @@ public:
         double reproj_chi2 = 5.991;         // per feature, 2 dof, 95 %
         int reproj_max_features = 80;       // evenly subsampled above this
         int reproj_min_features = 10;       // fewer survivors after chi2 -> no update
+
+        // ---- lens distortion (2026-12-17) ---------------------------------------------------
+        // radtan [k1, k2, p1, p2] (OpenCV / Kalibr order) of the full-resolution camera. All zeros
+        // (default) = pinhole, exactly the old behaviour. Otherwise every image is undistorted on
+        // decode and fx/fy/cx/cy are replaced by the undistorted camera's intrinsics, so the rest
+        // of the pipeline (sonar projection, KLT, PnP, gate, tight update) stays pinhole.
+        std::vector<double> distortion{0.0, 0.0, 0.0, 0.0};
+        double undistort_alpha = 0.0;       // 0 = crop to valid pixels only (no black borders), 1 = keep all
     };
 
     struct Diagnostics
@@ -375,6 +383,8 @@ private:
 
     // Measurement carried from take_measurement() to append_joint_measurement_rows().
     bool has_measurement_ = false;
+    // lens distortion: undistortion maps at full resolution (empty = pinhole camera)
+    cv::Mat undist_map1_, undist_map2_;
     // tight mode
     std::vector<Eigen::Vector3d> meas_X_;   ///< PnP inliers: 3D point in the previous camera
     std::vector<Eigen::Vector2d> meas_u_;   ///< ... and its pixel in the current image
@@ -537,6 +547,35 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
     declared("visual.sonar_seed_max", params_.sonar_seed_max);
     declared("visual.gate_max_gyro_deg", params_.gate_max_gyro_deg);
     declared("visual.gate_min_dt", params_.gate_min_dt);
+    declared("visual.distortion", params_.distortion);
+    declared("visual.undistort_alpha", params_.undistort_alpha);
+    {
+        const auto &d = params_.distortion;
+        const bool any = std::any_of(d.begin(), d.end(), [](double v) { return std::abs(v) > 0.0; });
+        if (any && (d.size() == 4 || d.size() == 5))
+        {
+            const cv::Mat K = (cv::Mat_<double>(3, 3) << params_.fx, 0.0, params_.cx,
+                               0.0, params_.fy, params_.cy, 0.0, 0.0, 1.0);
+            const cv::Mat D(d, true);
+            const cv::Size size(params_.image_width, params_.image_height);
+            const cv::Mat K_new = cv::getOptimalNewCameraMatrix(K, D, size, params_.undistort_alpha, size);
+            cv::initUndistortRectifyMap(K, D, cv::Mat(), K_new, size, CV_16SC2, undist_map1_, undist_map2_);
+            RCLCPP_INFO(node.get_logger(),
+                        "VisualFusion: undistorting images (k1 %.4f k2 %.4f p1 %.5f p2 %.5f, alpha %.2f): "
+                        "fx %.1f -> %.1f, fy %.1f -> %.1f, cx %.1f -> %.1f, cy %.1f -> %.1f",
+                        d[0], d[1], d[2], d[3], params_.undistort_alpha,
+                        params_.fx, K_new.at<double>(0, 0), params_.fy, K_new.at<double>(1, 1),
+                        params_.cx, K_new.at<double>(0, 2), params_.cy, K_new.at<double>(1, 2));
+            params_.fx = K_new.at<double>(0, 0);
+            params_.fy = K_new.at<double>(1, 1);
+            params_.cx = K_new.at<double>(0, 2);
+            params_.cy = K_new.at<double>(1, 2);
+        }
+        else if (any)
+        {
+            RCLCPP_WARN(node.get_logger(), "VisualFusion: visual.distortion needs 4 or 5 values; ignored");
+        }
+    }
     declared("visual.update_mode", params_.update_mode);
     declared("visual.reproj_sigma_px", params_.reproj_sigma_px);
     declared("visual.reproj_depth_sigma", params_.reproj_depth_sigma);
@@ -662,20 +701,31 @@ inline bool VisualFusion::decode(const sensor_msgs::msg::Image &msg, cv::Mat &ra
         {
             return false;
         }
+        cv::Mat image = bridge->image;
+        if (!undist_map1_.empty())
+        {
+            if (image.cols != undist_map1_.cols || image.rows != undist_map1_.rows)
+            {
+                return false;  // image size differs from visual.image_width/height: maps would be wrong
+            }
+            cv::Mat undistorted;
+            cv::remap(image, undistorted, undist_map1_, undist_map2_, cv::INTER_LINEAR);
+            image = undistorted;
+        }
 
         // Raw luminance, exactly as before: the image-quality gate keeps measuring this.
         cv::Mat mono;
-        if (bridge->image.channels() == 3)
+        if (image.channels() == 3)
         {
-            cv::cvtColor(bridge->image, mono, cv::COLOR_BGR2GRAY);
+            cv::cvtColor(image, mono, cv::COLOR_BGR2GRAY);
         }
-        else if (bridge->image.channels() == 4)
+        else if (image.channels() == 4)
         {
-            cv::cvtColor(bridge->image, mono, cv::COLOR_BGRA2GRAY);
+            cv::cvtColor(image, mono, cv::COLOR_BGRA2GRAY);
         }
         else
         {
-            mono = bridge->image;
+            mono = image;
         }
 
         if (params_.image_scale < 0.999)
@@ -702,12 +752,12 @@ inline bool VisualFusion::decode(const sensor_msgs::msg::Image &msg, cv::Mat &ra
         cv::Mat colour;
         if (params_.image_scale < 0.999)
         {
-            cv::resize(bridge->image, colour, cv::Size(), params_.image_scale,
+            cv::resize(image, colour, cv::Size(), params_.image_scale,
                        params_.image_scale, cv::INTER_AREA);
         }
         else
         {
-            colour = bridge->image;
+            colour = image;
         }
         track_gray = visual_frontend::enhance(colour, enhance_mode_, params_.clahe_clip);
         return !track_gray.empty();
