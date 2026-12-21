@@ -2139,8 +2139,18 @@ private:
         add("aux_considered", std::to_string(aux_considered_count_));
         add("aux_applied", std::to_string(aux_applied_count_));
         add("magnetometer_considered", std::to_string(mag_considered_count_));
-        add("heading_reference", aux_fusion_.reference.available ?
-            "ENU" : "unavailable");
+        add("heading_reference", aux_fusion_.north_status());
+        add("startup_heading_gap_deg", std::to_string(aux_fusion_.startup_gap()*180./M_PI));
+        add("startup_dip_gap_deg", std::to_string(aux_fusion_.startup_dip_gap()*180./M_PI));
+        add("active_compass", std::to_string(aux_fusion_.active_compass()));
+        add("compass_switches", std::to_string(aux_fusion_.compass_switches()));
+        for (size_t i = 0; i < 2; ++i) {
+            const std::string prefix = i ? "mag2_" : "mag1_";
+            add(prefix + "noise_scale", std::to_string(aux_fusion_.noise_scale(i)));
+            add(prefix + "ready", aux_fusion_.compass_ready(i) ? "true" : "false");
+            add(prefix + "samples", std::to_string(aux_fusion_.compass_samples(i)));
+            add(prefix + "updates", std::to_string(aux_fusion_.compass_updates(i)));
+        }
         add("mag_independent", std::to_string(aux_fusion_.independent));
         add("mag_unbracketed", std::to_string(mag_unbracketed_));
         add("magnetometer_applied", std::to_string(mag_applied_count_));
@@ -2511,14 +2521,17 @@ private:
                     {
                         ++mag_considered_count_;
                         const auto &ref = aux_fusion_.reference;
-                        if (ref.available && ref.version != published_version_) {
+                        const auto &startup = aux_fusion_.startup_enu_yaw;
+                        if ((published_version_ < 0 && startup) ||
+                            (ref.available && ref.version != published_version_)) {
+                            const double yaw = ref.available ? ref.yaw() : *startup;
                             published_version_ = ref.version;
                             geometry_msgs::msg::TransformStamped tf;
                             tf.header.stamp = get_ros_time(event.timestamp);
                             tf.header.frame_id = "camera_init";
                             tf.child_frame_id = "ENU";
-                            tf.transform.rotation.z = -std::sin(ref.yaw()/2);
-                            tf.transform.rotation.w = std::cos(ref.yaw()/2);
+                            tf.transform.rotation.z = -std::sin(yaw/2);
+                            tf.transform.rotation.w = std::cos(yaw/2);
                             static_tf_broadcaster_->sendTransform(tf);
                         }
                         if (applied) ++mag_applied_count_;
@@ -2541,7 +2554,7 @@ private:
             processing_stage_.store(3, std::memory_order_relaxed);
             if (auxiliary_fusion_enabled)
                 aux_fusion_.warn_timeouts(*this, Measures.lidar_end_time);
-            aux_fusion_.reference.age(Measures.lidar_end_time,aux_fusion_.period());
+            aux_fusion_.age_compasses(Measures.lidar_end_time);
             input_buffers_.SetProcessedTime(Measures.lidar_end_time);
             update_state_outputs();
             processing_stage_.store(4, std::memory_order_relaxed);
@@ -4391,7 +4404,7 @@ private:
     std::size_t imu_observation_count_ = 0;
     std::size_t aux_considered_count_ = 0;
     std::size_t aux_applied_count_ = 0;
-    int published_version_ = 0;
+    int published_version_ = -1;  // 0 denotes provisional ENU
     std::size_t mag_unbracketed_ = 0;
     std::size_t mag_considered_count_ = 0;
     std::size_t mag_applied_count_ = 0;

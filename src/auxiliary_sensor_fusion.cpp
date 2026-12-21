@@ -6,9 +6,6 @@ void AuxiliarySensorFusion::declare_parameters(rclcpp::Node &node)
     node.declare_parameter<std::string>("dvl.topic", "/auv/dvl");
     node.declare_parameter<std::vector<double>>("dvl.translation", {-0.079, -0.09691, -0.25938});
     node.declare_parameter<std::vector<double>>("dvl.rotation", {0.0, 0.0, 0.0});
-    node.declare_parameter<std::string>("magnetometer.mode", "alignment_only");
-    node.declare_parameter<std::vector<double>>("magnetometer.soft_iron_matrix",
-        {1.,0.,0.,0.,1.,0.,0.,0.,1.});
     node.declare_parameter<double>("dvl.frequency", 15.0);
     node.declare_parameter<double>("dvl.max_transport_delay", 0.0);
 
@@ -24,16 +21,24 @@ void AuxiliarySensorFusion::declare_parameters(rclcpp::Node &node)
     node.declare_parameter<double>("pressure.init_covariance", 1e4);
     node.declare_parameter<double>("pressure.fluid_density", 1025.0);
 
-    node.declare_parameter<bool>("magnetometer.enable", false);
-    node.declare_parameter<std::string>("magnetometer.topic", "/auv/imu/magnetic_field");
-    node.declare_parameter<std::vector<double>>(
-        "magnetometer.rotation", {0.0, 0.0, 0.0});
-    node.declare_parameter<std::vector<double>>(
-        "magnetometer.hard_iron_offset", {0.0, 0.0, 0.0});
-    node.declare_parameter<double>("magnetometer.covariance", 1.849e-11);
-    node.declare_parameter<std::vector<double>>(
-        "magnetometer.expected_field_horizontal_down_t", std::vector<double>{});
-    node.declare_parameter<double>("magnetometer.frequency", 4.0);
+    node.declare_parameter<int>("primary_compass", 1);
+    for (int i = 0; i < 2; ++i)
+    {
+        const std::string prefix = i == 0 ? "magnetometer." : "magnetometer2.";
+        node.declare_parameter<std::string>(prefix + "mode", "alignment_only");
+        node.declare_parameter<std::vector<double>>(prefix + "soft_iron_matrix",
+            {1.,0.,0.,0.,1.,0.,0.,0.,1.});
+        node.declare_parameter<bool>(prefix + "enable", false);
+        node.declare_parameter<std::string>(prefix + "topic", i == 0 ? "/auv/imu/magnetic_field" : "/auv/imu/magnetic_field2");
+        node.declare_parameter<std::vector<double>>(
+            prefix + "rotation", {0.0, 0.0, 0.0});
+        node.declare_parameter<std::vector<double>>(
+            prefix + "hard_iron_offset", {0.0, 0.0, 0.0});
+        node.declare_parameter<double>(prefix + "covariance", 1.849e-11);
+        node.declare_parameter<std::vector<double>>(
+            prefix + "expected_field_horizontal_down_t", std::vector<double>{});
+        node.declare_parameter<double>(prefix + "frequency", 4.0);
+    }
 }
 
 void AuxiliarySensorFusion::load_parameters(rclcpp::Node &node)
@@ -89,42 +94,57 @@ void AuxiliarySensorFusion::load_parameters(rclcpp::Node &node)
     }
     pressure_R_ = uwfl2::rotation_from_rpy_degrees(pressure_R);
 
-    node.get_parameter_or<bool>("magnetometer.enable", mag_enable_, false);
-    node.get_parameter_or<std::string>("magnetometer.topic", mag_topic_, "/auv/imu/magnetic_field");
-    node.get_parameter_or<double>("magnetometer.covariance", mag_cov_, 1.849e-11);
-    const auto expected = node.get_parameter("magnetometer.expected_field_horizontal_down_t").as_double_array();
-    const auto hard_iron = node.get_parameter("magnetometer.hard_iron_offset").as_double_array();
-    if (hard_iron.size() != 3 ||
-        !std::all_of(hard_iron.begin(), hard_iron.end(), [](double value) { return std::isfinite(value); }))
-        throw std::invalid_argument("magnetometer.hard_iron_offset needs three finite components in tesla");
-    mag_hard_iron_ = Eigen::Map<const V3D>(hard_iron.data());
-    if (!expected.empty())
+    const auto primary = node.get_parameter("primary_compass").as_int();
+    if (primary != 1 && primary != 2) throw std::invalid_argument("primary_compass must be 1 or 2");
+    preferred_ = primary - 1;
+    for (int i = 0; i < 2; ++i)
     {
-        if (expected.size() != 2 || !std::isfinite(expected[0]) ||
-            !std::isfinite(expected[1]) || expected[0] <= 0.0)
-            throw std::invalid_argument("Expected magnetic field needs positive horizontal and finite down components");
-        mag_expected_field_ << expected[0], expected[1];
-    }
-    double mag_frequency;
-    node.get_parameter_or<double>("magnetometer.frequency", mag_frequency, 4.0);
-    if (!std::isfinite(mag_frequency) || mag_frequency <= 0.0)
-        RCLCPP_WARN(node.get_logger(),
-                    "magnetometer.frequency must be positive. Using 4 Hz.");
-    mag_timeout_ = uwfl2::timeout_from_frequency(mag_frequency, 4.0);
+        auto &sensor = compasses_[i];
+        const std::string prefix = i == 0 ? "magnetometer." : "magnetometer2.";
+        node.get_parameter_or<bool>(prefix + "enable", sensor.mag_enable_, false);
+        node.get_parameter_or<std::string>(prefix + "topic", sensor.mag_topic_, i == 0 ? "/auv/imu/magnetic_field" : "/auv/imu/magnetic_field2");
+        node.get_parameter_or<double>(prefix + "covariance", sensor.mag_cov_, 1.849e-11);
+        const auto expected = node.get_parameter(prefix + "expected_field_horizontal_down_t").as_double_array();
+        const auto hard_iron = node.get_parameter(prefix + "hard_iron_offset").as_double_array();
+        if (hard_iron.size() != 3 ||
+            !std::all_of(hard_iron.begin(), hard_iron.end(), [](double value) { return std::isfinite(value); }))
+            throw std::invalid_argument(prefix + "hard_iron_offset needs three finite components in tesla");
+        sensor.mag_hard_iron_ = Eigen::Map<const V3D>(hard_iron.data());
+        if (!expected.empty())
+        {
+            if (expected.size() != 2 || !std::isfinite(expected[0]) ||
+                !std::isfinite(expected[1]) || expected[0] <= 0.0)
+                throw std::invalid_argument("Expected magnetic field needs positive horizontal and finite down components");
+            sensor.mag_expected_field_ << expected[0], expected[1];
+        }
+        double mag_frequency;
+        node.get_parameter_or<double>(prefix + "frequency", mag_frequency, 4.0);
+        if (!std::isfinite(mag_frequency) || mag_frequency <= 0.0)
+            throw std::invalid_argument(prefix + "frequency must be positive");
+        sensor.mag_timeout_ = uwfl2::timeout_from_frequency(mag_frequency, 4.0);
 
-    std::vector<double> mag_rotation;
-    node.get_parameter_or<std::vector<double>>(
-        "magnetometer.rotation", mag_rotation, {0.0, 0.0, 0.0});
-    const auto mode = node.get_parameter("magnetometer.mode").as_string();
-    scalar_ = mode == "scalar";
-    if (!scalar_ && mode != "alignment_only")
-        throw std::invalid_argument("magnetometer.mode must be alignment_only or scalar");
-    const auto soft = node.get_parameter("magnetometer.soft_iron_matrix").as_double_array();
-    if (soft.size()!=9) throw std::invalid_argument("Expected 9 soft-iron entries");
-    const M3D S = Eigen::Map<const Eigen::Matrix<double,3,3,Eigen::RowMajor>>(soft.data());
-    if (!S.allFinite() || !S.isApprox(S.transpose()) || S.llt().info()!=Eigen::Success)
-        throw std::invalid_argument("Expected a symmetric positive definite soft-iron matrix");
-    mag_sensor_to_body_ = uwfl2::rotation_from_rpy_degrees(mag_rotation)*S;
+        std::vector<double> mag_rotation;
+        node.get_parameter_or<std::vector<double>>(
+            prefix + "rotation", mag_rotation, {0.0, 0.0, 0.0});
+        const auto mode = node.get_parameter(prefix + "mode").as_string();
+        sensor.scalar_ = mode == "scalar";
+        if (!sensor.scalar_ && mode != "alignment_only")
+            throw std::invalid_argument(prefix + "mode must be alignment_only or scalar");
+        const auto soft = node.get_parameter(prefix + "soft_iron_matrix").as_double_array();
+        if (soft.size()!=9) throw std::invalid_argument("Expected 9 soft-iron entries");
+        const M3D S = Eigen::Map<const Eigen::Matrix<double,3,3,Eigen::RowMajor>>(soft.data());
+        if (!S.allFinite() || !S.isApprox(S.transpose()) || S.llt().info()!=Eigen::Success)
+            throw std::invalid_argument("Expected a symmetric positive definite soft-iron matrix");
+        sensor.mag_sensor_to_body_ = uwfl2::rotation_from_rpy_degrees(mag_rotation)*S;
+
+        if (!(sensor.mag_cov_ > 0.) || !std::isfinite(sensor.mag_cov_) ||
+            mag_rotation.size() != 3 || !sensor.mag_sensor_to_body_.allFinite())
+            throw std::invalid_argument(prefix + "invalid covariance or rotation");
+    }
+    if (compasses_[0].mag_enable_ && compasses_[1].mag_enable_ &&
+        compasses_[0].mag_topic_ == compasses_[1].mag_topic_)
+        throw std::invalid_argument("Enabled compass topics must differ");
+    if (!compasses_[preferred_].mag_enable_) preferred_ = 1 - preferred_;
 
     if (!std::isfinite(dvl_frequency_) || dvl_frequency_ <= 0.0)
     {
@@ -145,8 +165,7 @@ void AuxiliarySensorFusion::load_parameters(rclcpp::Node &node)
     pressure_cov_ = std::max(1e-6, pressure_cov_);
     pressure_b_init_cov_ = std::max(1e-12, pressure_b_init_cov_);
     pressure_fluid_density_ = std::max(1e-6, pressure_fluid_density_);
-    // sensor_msgs/MagneticField and its covariance use tesla and tesla^2.
-    mag_cov_ = std::max(1e-18, mag_cov_);
+
 }
 
 void AuxiliarySensorFusion::create_subscriptions(
@@ -174,13 +193,14 @@ void AuxiliarySensorFusion::create_subscriptions(
             pressure_topic_, qos, std::bind(&AuxiliarySensorFusion::pressure_callback, this, std::placeholders::_1),
             options);
     }
-    if (mag_enable_)
+    for (size_t i = 0; i < 2; ++i)
     {
+        auto &sensor = compasses_[i];
+        if (!sensor.mag_enable_) continue;
         rclcpp::SubscriptionOptions options;
         options.callback_group = mag_callback_group;
-        sub_mag_ = node.create_subscription<MagMsg>(
-            mag_topic_, qos, std::bind(&AuxiliarySensorFusion::mag_callback, this, std::placeholders::_1),
-            options);
+        sensor.sub_mag_ = node.create_subscription<MagMsg>(
+            sensor.mag_topic_, qos, [this, i](MagMsg::ConstSharedPtr msg) { mag_callback(i, msg); }, options);
     }
 }
 
@@ -210,14 +230,15 @@ std::vector<AuxiliarySensorFusion::TimedMeasurement> AuxiliarySensorFusion::take
                 {get_time_sec(msg->header.stamp), MeasurementKind::Pressure, nullptr, msg, nullptr});
         }
     }
-    if (mag_enable_)
+    for (size_t i = 0; i < 2; ++i)
     {
-        const auto messages = take_mag_measurements(begin_time, end_time);
+        if (!compasses_[i].mag_enable_) continue;
+        const auto messages = take_mag_measurements(compasses_[i], begin_time, end_time);
         measurements.reserve(measurements.size() + messages.size());
         for (const auto &msg : messages)
         {
             measurements.push_back(
-                {get_time_sec(msg->header.stamp), MeasurementKind::Magnetometer, nullptr, nullptr, msg});
+                {get_time_sec(msg->header.stamp), MeasurementKind::Magnetometer, nullptr, nullptr, msg, 0., i});
         }
     }
 
@@ -246,10 +267,10 @@ bool AuxiliarySensorFusion::apply_timed_measurement(
                    apply_pressure_update(*measurement.pressure, kf);
         case MeasurementKind::Magnetometer:
         {
-            if (!mag_enable_ || !measurement.magnetometer || measurement.lag > .020 ||
+            if (measurement.compass >= 2 || !compasses_[measurement.compass].mag_enable_ || !measurement.magnetometer || measurement.lag > .020 ||
                 (measurement.lag > 0 && !imu_sample.valid)) return false;
             const V3D delta = -measurement.lag * (imu_sample.raw_gyro - kf.get_x().bg);
-            return apply_mag_update(*measurement.magnetometer, kf,
+            return apply_mag_update(measurement.compass, *measurement.magnetometer, kf,
                                     delta.norm() > 0 ? M3D(Eigen::AngleAxisd(delta.norm(),delta.normalized())) : M3D::Identity());
         }
     }
@@ -267,8 +288,9 @@ AuxiliarySensorFusion::LateMeasurementCounts AuxiliarySensorFusion::take_late_me
 AuxiliarySensorFusion::Availability AuxiliarySensorFusion::availability() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return {last_timestamp_dvl_, last_timestamp_pressure_, last_timestamp_mag_,
-            dvl_timeout_, pressure_timeout_, mag_timeout_};
+    const auto &sensor = compasses_[compasses_[1].last_timestamp_mag_ > compasses_[0].last_timestamp_mag_];
+    return {last_timestamp_dvl_, last_timestamp_pressure_, sensor.last_timestamp_mag_,
+            dvl_timeout_, pressure_timeout_, sensor.mag_timeout_};
 }
 
 AuxiliarySensorFusion::WatermarkStatus
@@ -312,8 +334,14 @@ AuxiliarySensorFusion::correction_watermark(
           result.dvl_holding, result.dvl_missing);
     apply(pressure_enable_, last_timestamp_pressure_, pressure_timeout_, 0.0,
           result.pressure_holding, result.pressure_missing);
-    apply(mag_enable_, last_timestamp_mag_, mag_timeout_, 0.0,
-          result.magnetometer_holding, result.magnetometer_missing);
+    for (auto &sensor : compasses_)
+    {
+        bool holding = false, missing = false;
+        apply(sensor.mag_enable_, sensor.last_timestamp_mag_, sensor.mag_timeout_, 0.0,
+              holding, missing);
+        result.magnetometer_holding |= holding;
+        result.magnetometer_missing |= missing;
+    }
     return result;
 }
 
@@ -332,12 +360,16 @@ void AuxiliarySensorFusion::warn_timeouts(rclcpp::Node &node, double end_time) c
                              "No pressure message for %.2f s (timeout %.2f s).",
                              end_time - last_timestamp_pressure_, pressure_timeout_);
     }
-    if (mag_enable_ && last_timestamp_mag_ > 0.0 && end_time - last_timestamp_mag_ > mag_timeout_)
+    for (auto &sensor : compasses_)
     {
-        RCLCPP_WARN_THROTTLE(node.get_logger(), *node.get_clock(), 5000,
-                             "No magnetometer message for %.2f s (timeout %.2f s).",
-                             end_time - last_timestamp_mag_, mag_timeout_);
+        if (sensor.mag_enable_ && sensor.last_timestamp_mag_ > 0.0 && end_time - sensor.last_timestamp_mag_ > sensor.mag_timeout_)
+        {
+            RCLCPP_WARN_THROTTLE(node.get_logger(), *node.get_clock(), 5000,
+                                 "No %s message for %.2f s (timeout %.2f s).",
+                                 sensor.mag_topic_.c_str(), end_time - sensor.last_timestamp_mag_, sensor.mag_timeout_);
+        }
     }
+
 }
 
 bool AuxiliarySensorFusion::dvl_enabled() const
@@ -347,7 +379,24 @@ bool AuxiliarySensorFusion::pressure_enabled() const
 { return pressure_enable_; }
 
 bool AuxiliarySensorFusion::mag_enabled() const
-{ return mag_enable_; }
+{ return compasses_[0].mag_enable_ || compasses_[1].mag_enable_; }
+
+bool AuxiliarySensorFusion::scalar_aiding() const
+{
+    for (const auto &sensor : compasses_)
+        if (sensor.mag_enable_ && sensor.scalar_) return true;
+    return false;
+}
+
+void AuxiliarySensorFusion::age_compasses(double timestamp)
+{
+    for (auto &sensor : compasses_)
+        sensor.reference.age(timestamp, sensor.period());
+    if (active_ >= 0 && !compasses_[active_].reference.available)
+        active_ = -1;
+    if (!compasses_[0].mag_enable_ || !compasses_[1].mag_enable_)
+        reference = compasses_[preferred_].reference;
+}
 
 double AuxiliarySensorFusion::dvl_b_init_cov() const
 { return dvl_b_init_cov_; }
@@ -885,8 +934,9 @@ void AuxiliarySensorFusion::pressure_callback(const PressureMsg::ConstSharedPtr 
     pressure_buffer_.push_back(msg);
 }
 
-void AuxiliarySensorFusion::mag_callback(const MagMsg::ConstSharedPtr msg)
+void AuxiliarySensorFusion::mag_callback(size_t index, const MagMsg::ConstSharedPtr msg)
 {
+    auto &sensor = compasses_[index];
     const V3D raw(msg->magnetic_field.x,
                   msg->magnetic_field.y,
                   msg->magnetic_field.z);
@@ -899,81 +949,143 @@ void AuxiliarySensorFusion::mag_callback(const MagMsg::ConstSharedPtr msg)
     }
     const double timestamp = get_time_sec(msg->header.stamp);
     std::lock_guard<std::mutex> lock(mutex_);
-    if (last_timestamp_mag_ >= 0.0 &&
-        std::abs(timestamp - last_timestamp_mag_) <= 1e-9)
+    if (sensor.last_timestamp_mag_ >= 0.0 &&
+        std::abs(timestamp - sensor.last_timestamp_mag_) <= 1e-9)
     {
         return;
     }
-    if (timestamp < last_timestamp_mag_)
+    if (timestamp < sensor.last_timestamp_mag_)
     {
-        mag_buffer_.clear();
-        last_mag_raw_valid_ = false;
+        sensor.mag_buffer_.clear();
+        sensor.last_mag_raw_valid_ = false;
 
     }
-    last_timestamp_mag_ = timestamp;
+    sensor.last_timestamp_mag_ = timestamp;
     // Some drivers republish one hardware reading at the IMU rate with a
     // fresh ROS timestamp. Treat an identical field vector as the same
     // magnetic sample so it cannot initialize or update the filter twice.
-    if (last_mag_raw_valid_ &&
-        (raw.array() == last_mag_raw_.array()).all())
+    if (sensor.last_mag_raw_valid_ &&
+        (raw.array() == sensor.last_mag_raw_.array()).all())
     {
         return;
     }
-    last_mag_raw_ = raw;
-    last_mag_raw_valid_ = true;
-    mag_buffer_.push_back(msg);
+    sensor.last_mag_raw_ = raw;
+    sensor.last_mag_raw_valid_ = true;
+    sensor.mag_buffer_.push_back(msg);
 }
 
-V3D AuxiliarySensorFusion::magnetic_field_body(const MagMsg &msg) const
+V3D AuxiliarySensorFusion::magnetic_field_body(const Compass &sensor, const MagMsg &msg) const
 {
     const V3D raw(msg.magnetic_field.x,
                   msg.magnetic_field.y,
                   msg.magnetic_field.z);
-    return mag_sensor_to_body_ * (raw - mag_hard_iron_);
+    return sensor.mag_sensor_to_body_ * (raw - sensor.mag_hard_iron_);
 }
 
-std::vector<AuxiliarySensorFusion::MagMsg::ConstSharedPtr> AuxiliarySensorFusion::take_mag_measurements(double begin_time, double end_time)
+std::vector<AuxiliarySensorFusion::MagMsg::ConstSharedPtr> AuxiliarySensorFusion::take_mag_measurements(Compass &sensor, double begin_time, double end_time)
 {
     std::vector<MagMsg::ConstSharedPtr> messages;
     std::lock_guard<std::mutex> lock(mutex_);
-    while (!mag_buffer_.empty())
+    while (!sensor.mag_buffer_.empty())
     {
-        const double stamp = get_time_sec(mag_buffer_.front()->header.stamp);
+        const double stamp = get_time_sec(sensor.mag_buffer_.front()->header.stamp);
         if (stamp <= begin_time + uwfl2::kAcquisitionTimeTolerance)
         {
             ++late_measurement_counts_.magnetometer;
-            mag_buffer_.pop_front();
+            sensor.mag_buffer_.pop_front();
             continue;
         }
         if (stamp > end_time + uwfl2::kAcquisitionTimeTolerance)
             break;
-        messages.push_back(mag_buffer_.front());
-        mag_buffer_.pop_front();
+        messages.push_back(sensor.mag_buffer_.front());
+        sensor.mag_buffer_.pop_front();
     }
     return messages;
 }
 
-bool AuxiliarySensorFusion::apply_mag_update(const MagMsg &msg, Ekf &kf, const M3D &back)
+bool AuxiliarySensorFusion::apply_mag_update(int index, const MagMsg &msg, Ekf &kf, const M3D &back)
 {
+    auto &sensor = compasses_[index];
+    auto &local_ref = sensor.reference;
     const double timestamp = get_time_sec(msg.header.stamp);
-    const V3D body = magnetic_field_body(msg);
-    if (!cadence.take(timestamp, body, period())) return false;
-    ++independent;
+    const V3D body = magnetic_field_body(sensor, msg);
+    const bool selected = sensor.cadence.take(timestamp, body, sensor.period());
+    if (selected) { ++independent; ++sensor.samples; }
+    if (startup_time_ < 0.) startup_time_ = timestamp;
+    age_compasses(timestamp);
+    const auto &primary = compasses_[preferred_];
+    const bool primary_missing = timestamp - startup_time_ > std::max(1., 3 * primary.period()) &&
+        primary.reference.last_good < 0.;
+    if (!selected && (startup_enu_yaw || !std::isfinite(timestamp))) return false;
     const V3D measured = back * body;
     const auto state = kf.get_x();
     const M3D R = state.rot.toRotationMatrix();
     const V3D up = V3D::UnitZ();
     double field_noise_scale = 1.;
-    if (mag_expected_field_.x() > 0.) {
+    if (sensor.mag_expected_field_.x() > 0.) {
         field_noise_scale = underwater_fastlio::magnetometer::field_variance_scale(
-            measured, R.transpose()*up, mag_expected_field_);
-        if (field_noise_scale <= 0.) return reference.reject();
+            measured, R.transpose()*up, sensor.mag_expected_field_);
+        if (field_noise_scale <= 0.) return selected ? local_ref.reject() : false;
     }
-    const int prior_version = reference.version;
-    if (!reference.observe(timestamp, R*measured, period())) return false;
-    // A commit consumes the last qualification sample exactly once.
-    if (!scalar_ || reference.version != prior_version) return false;
-    const V3D &horizontal_reference = reference.north;
+    const V3D local = R * measured;
+    // The cadence seed can supply a provisional transform without counting
+    // as an independent observation or affecting the qualification window.
+    if (!startup_enu_yaw && (index == preferred_ || primary_missing) && uwfl2::CompassReference::valid_field(local))
+        startup_enu_yaw = std::atan2(local.x(), local.y());
+    if (!selected) return false;
+    // IMU propagation supplies the gyro rotation from startup to this
+    // boundary. back compensates the sub-sample gyro rotation to the stamp.
+    const M3D field_covariance = sensor.mag_cov_ * back * sensor.mag_sensor_to_body_ *
+                                 sensor.mag_sensor_to_body_.transpose() * back.transpose();
+    if (!uwfl2::CompassReference::valid_field(local)) return local_ref.reject();
+    const V3D jac = R.transpose() * V3D(local.y(), -local.x(), 0.) / local.head<2>().squaredNorm();
+    const double variance = jac.dot(field_covariance * jac) * field_noise_scale;
+    const int prior_version = local_ref.version;
+    if (!local_ref.observe(timestamp, local, sensor.period(), variance)) return false;
+
+    const auto &other = compasses_[1-index];
+    const bool dual = other.mag_enable_;
+    if (!reference.available) {
+        if (dual && other.reference.available) {
+            reference = primary.reference;
+            reference.north = joint_.combine(primary.reference, compasses_[1-preferred_].reference);
+            joint_used_ = !joint_.ambiguous;
+            if (joint_.ambiguous)
+                RCLCPP_WARN(rclcpp::get_logger("fastlio_mapping"),
+                            "Ambiguous magnetic ENU: heading gap %.1f deg, dip gap %.1f deg. Using compass %d.",
+                            joint_.separation*180./M_PI, joint_.inclination_gap*180./M_PI, preferred_+1);
+        } else {
+            // Allow a complete window for the slower compass before fallback.
+            if (dual && timestamp-startup_time_ < 25.*std::max(sensor.period(), other.period()))
+                return false;
+            reference = local_ref;
+        }
+        active_ = primary.reference.available ? preferred_ : index;
+        previous_ = active_;
+        return false;
+    }
+    if (active_ < 0) {
+        if (previous_ >= 0 && previous_ != index) ++switches_;
+        previous_ = active_ = index;
+    }
+    // Each sensor observes changes about its own gyro-compensated north.
+    // Never inject a fixed inter-sensor offset as a yaw correction.
+    if (!sensor.scalar_ || local_ref.version != prior_version) return false;
+    if (dual) {
+        field_noise_scale *= local_ref.disturbance(local);
+        if (other.scalar_) {
+            const double window = std::max(sensor.period(),other.period());
+            const double weight = sensor.budget.take(timestamp,sensor.period(),window,startup_time_);
+            if (weight < 1e-9) return false;
+            field_noise_scale /= weight;
+            if (other.reference.available && timestamp-other.reference.last_good <= 2.*window) {
+                const double gap = local_ref.last_residual - other.reference.last_residual;
+                field_noise_scale *= 1. + std::pow(gap/(7.5*M_PI/180.),2);
+            }
+        }
+    }
+    sensor.noise_scale = field_noise_scale;
+    const V3D &horizontal_reference = local_ref.north;
     const auto observation = underwater_fastlio::magnetometer::evaluate(
         R, measured, horizontal_reference, up);
     if (!observation.valid)
@@ -981,7 +1093,6 @@ bool AuxiliarySensorFusion::apply_mag_update(const MagMsg &msg, Ekf &kf, const M
         return false;
     }
 
-    const M3D field_covariance = mag_cov_ * back * mag_sensor_to_body_ * mag_sensor_to_body_.transpose() * back.transpose();
     double heading_covariance =
         (observation.magnetic_jacobian * field_covariance *
          observation.magnetic_jacobian.transpose())(0, 0) * field_noise_scale;
@@ -1036,5 +1147,6 @@ bool AuxiliarySensorFusion::apply_mag_update(const MagMsg &msg, Ekf &kf, const M
     kf.change_x(updated_state);
     typename Ekf::cov fixed_P = P_new;
     kf.change_P(fixed_P);
+    ++sensor.updates;
     return true;
 }
