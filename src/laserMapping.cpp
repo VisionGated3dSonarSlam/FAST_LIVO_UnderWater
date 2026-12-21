@@ -109,6 +109,8 @@ double filter_size_corner_min = 0, filter_size_surf_min = 0, filter_size_map_min
 double cube_len = 0, HALF_FOV_COS = 0, FOV_DEG = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
 double last_processed_time = -1.0, lidar_timeout = 0.25, imu_rate_hz = 100.0;
 double gravity_m_s2 = G_m_s2;
+// 2026-12-21: added to every sonar header stamp (s). SVIn+ sonar stamps are 4.64 s later than the IMU clock.
+double lidar_time_offset = 0.0;
 int    effct_feat_num = 0, scan_count = 0, publish_count = 0;
 int    iterCount = 0, feats_down_size = 0, NUM_MAX_ITERATIONS = 0, laserCloudValidNum = 0, pcd_save_interval = -1, pcd_index = 0;
 bool   point_selected_surf[100000] = {0};
@@ -291,7 +293,7 @@ void lasermap_fov_segment()
 
 void standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::UniquePtr msg) 
 {
-    const double cur_time = get_time_sec(msg->header.stamp);
+    const double cur_time = get_time_sec(msg->header.stamp) + lidar_time_offset;
     PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
     // Point-cloud conversion is intentionally outside the shared sensor-buffer
     // lock and in its own callback group. Large sonar messages must not starve
@@ -1074,6 +1076,7 @@ public:
                               0.0, 0.0, 1.0});
         this->declare_parameter<double>("common.imu_rate_hz", 100.0);
         this->declare_parameter<double>("common.lidar_timeout", 0.25);
+        this->declare_parameter<double>("common.lidar_time_offset", 0.0);
         this->declare_parameter<double>("common.gravity_m_s2", G_m_s2);
         this->declare_parameter<double>("filter_size_corner", 0.5);
         this->declare_parameter<double>("filter_size_surf", 0.5);
@@ -1155,6 +1158,8 @@ public:
                              0.0, 0.0, 1.0});
         this->get_parameter_or<double>("common.imu_rate_hz", imu_rate_hz, 100.0);
         this->get_parameter_or<double>("common.lidar_timeout", lidar_timeout, 0.25);
+        this->get_parameter_or<double>("common.lidar_time_offset", lidar_time_offset, 0.0);
+        if (lidar_time_offset != 0.0) RCLCPP_WARN(this->get_logger(), "common.lidar_time_offset = %+.3f s added to every sonar stamp", lidar_time_offset);
         this->get_parameter_or<double>("common.gravity_m_s2", gravity_m_s2, G_m_s2);
         this->get_parameter_or<double>("filter_size_corner",filter_size_corner_min,0.5);
         this->get_parameter_or<double>("filter_size_surf",filter_size_surf_min,0.5);

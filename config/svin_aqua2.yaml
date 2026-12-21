@@ -1,0 +1,237 @@
+# SVIn+ (IROS 2026) Aqua2 dataset, made 2026-12-17 from sea_argo.yaml + Calibration/aqua2_svin_plus_calibration.yaml.
+# Body = FLU IMU frame of the supervisor's converted topics (/auv/imu/data_raw): Aqua2 IMU S (FRD) turned by F = diag(1,-1,-1).
+#   sonar:    R = F R_SL, T = F p        (same as Prof. Simetti's fastlio.yaml: rpy 6.787/7.219/6.212 deg)
+#   DVL:      R = F R_SV F, T = F p      (rpy -0.267/0.516/2.853 deg)
+#   pressure: T = F p
+#   camera (left, Kalibr) <- sonar = inv(T_SC) T_SL; radtan distortion undistorted on decode (fx..cy replaced at start-up).
+# Magnetometer OFF (not in the converted topics). Everything else (noise, gate, front end) as on Argo.
+# FAST-LIO UnderWater on the real BlueROV2 "Argo" (Water Linked Sonar 3D-15, gimbal camera locked,
+# DVL A50, Bar30, Navigator IMU). FIRST-LIGHT config for the sea trial: it is meant to RUN on the live
+# streams and show that everything is wired, not to be accurate.
+#
+#  - IMU / sonar / DVL / pressure / magnetometer: copied from sunkenBoat.yaml (April 2026, same vehicle).
+#  - camera <- sonar extrinsic: rough guess from the vehicle layout (sonar ~15 cm behind and ~10 cm
+#    above the camera, pitched ~10 deg). Replace with the E2 calibration result.
+#  - camera intrinsics: placeholder until E1. cx, cy MUST match the image size.
+#  - Topic names: the values below are the defaults; sea_kit/run_slam_live.sh overwrites them from
+#    sea_kit/sea_topics.yaml, so change names there.
+#  - Live: launch with use_sim_time:=false (the launch file defaults to true for the sim bags).
+#
+# Things to set on the day are marked  <-- SET.
+/**:
+    ros__parameters:
+        max_iteration: 4
+        filter_size_surf: 0.3
+        filter_size_map: 0.3
+        cube_side_length: 100.0
+        map_file_path: "./sea_argo.pcd"
+
+        common:
+            lid_topic:  "/sonar_point_cloud"
+            imu_topic:  "/auv/imu/data_raw"
+            world_frame: "World"
+            # No surveyed reference at the sea site yet: the map frame starts at the first pose.
+            world_to_camera_init_T: [ 0.0, 0.0, 0.0 ]
+            world_to_camera_init_R: [ 1.0, 0.0, 0.0,
+                                      0.0, 1.0, 0.0,
+                                      0.0, 0.0, 1.0 ]
+            imu_rate_hz: 100.0
+            # sonar ~6 Hz (0.17 s/scan); sunkenBoat used 0.25 s. A little more margin for the tether link.
+            lidar_timeout: 0.5
+            lidar_time_offset: -4.644   # sonar stamp + this = IMU clock (imu_topic_lag.py: receive - stamp = -4.644 s; sonar_gyro_sync 4.66 s)
+            gravity_m_s2: 9.81
+
+        preprocess:
+            blind: 0.2
+
+        mapping:
+            noiseless_imu: false
+            obs_manager_sonar_timeout: 0.0
+            obs_manager_ramp_time: 0.0
+            obs_manager_freeze_cov: 1.0e-10
+            imu_gyro_scale: [ 1.0, 1.0, 1.0 ]
+
+            b_acc_cov: 0.2
+            # 1e-9 since 2026-12-09 (was 1e-6): with 1e-6 the filter used the gyro bias as a knob to absorb the sonar's
+            # heading nudges (SLAM yaw slid ~0.5 deg/s away from the gyro; the real bias is ~0.07 deg/s). On
+            # backnforth2sntry 460 s -> end (ends at the start dock): start->end error 20.2 m -> 5.3 m, dock seen
+            # twice 21.2 m / 20 deg apart -> 7.1 m / 12 deg, UGPS rms 6.1 -> 2.0 m (tools/closure_compare.py).
+            # Trusting the sonar less (laser_point_cov x4) did not help (19.3 m).
+            b_gyr_cov: 1.0e-9
+            init_b_acc_cov: 0.001
+            init_b_gyr_cov: 0.0001
+            init_grav_cov: 0.00001
+
+            acc_cov: 0.1
+            gyr_cov: 0.000001
+            imu_orientation_cov: 3.0461742e-6
+            imu_orientation_gate_sigma: 0.0
+            accel_attitude_cov: 1.2184697e-3
+            accel_attitude_norm_gate: 2.0
+            laser_point_cov_xy: 0.1
+            laser_point_cov_z: 0.2
+            fov_degree:    90.0
+            det_range:     15.0
+            # IMU (vehicle Navigator, /auv/imu/data_raw) <- sonar.
+            # ROTATION 2026-12-07 from data: sea_kit/tools/imu_check.py on Dec 1 'cali' (vehicle gyro vs sonar internal IMU
+            # gyro, 46 s of turning, 0.5 deg median error; gravity agrees to 2.2 deg; sonar stamps -3 ms vs vehicle IMU).
+            # = roll 89.7, pitch 21.5, yaw -0.8 deg. Cross-check: camera<-sonar calibration x this gives camera vs vehicle
+            # within 2.6 deg of level-forward.
+            # TRANSLATION 2026-12-09 from DATA (imu_check.py step 6 on Dec 1 'cali'): accelerometer lever arm of the sonar
+            # IMU (187 s of rotation, halves agree to 0.5 cm) + driver offset of the sonar origin -> [0.118, -0.014, 0.132].
+            # CAD (measured point of the old mount + 24.1 mm fwd / 40.7 mm up) gave [0.11758, 0.02148, 0.15663]: forward
+            # agrees to 0.4 mm; side / height differ because the measured point is not the acoustic origin of the rolled,
+            # more-pitched sonar. Upstream configs (another vehicle) had [0.09382, -0.02148, 0.11593].
+            extrinsic_T: [ 0.417990112, 0.039174931, -0.210290601 ]
+            extrinsic_R: [ +0.986246826, -0.092687579, +0.136843750,
+                           +0.107351780, +0.988769013, -0.103978042,
+                           -0.125669387, +0.117238435, +0.985120478 ]
+
+        dvl:
+            enable: true
+            topic: "/auv/dvl"
+            # DVL position in the vehicle-IMU frame (x forward, y left, z up), 2026-12-09 from Mahmoud's CAD numbers:
+            # 77.58 mm behind, 120.45 mm RIGHT (top view, front up), 115.38 mm below the IMU.
+            # Upstream value (another vehicle) was [-0.079, -0.09691, -0.25938].
+            # Rotation identity VERIFIED 2026-12-09 (dvl_frame_check.py, Dec 1 cali): /auv/dvl = diag(1,-1,-1) x raw DVL
+            # (exact, 0 lag) = x fwd, y left, z up; its z vs pressure depth rate corr +0.86. The DVL's own attitude frame
+            # chained through the IMU data is aligned with the vehicle within 6.7 deg (noisy, weak axis).
+            extrinsic_T: [ -0.221911830, -0.045992700, -0.020263176 ]
+            extrinsic_R: [ +0.998719798, -0.049818734, +0.008766900,
+                           +0.049775375, +0.998747434, +0.005096521,
+                           -0.009009822, -0.004653620, +0.999948582 ]
+            dvl_timeout: 0.55
+            velocity_cov: 1.0e-4
+            innovation_gate_sigma: 0.0
+            bias_init_cov: 1.0e-8
+
+        pressure:
+            enable: true
+            topic: "/auv/pressure/scaled2"
+            extrinsic_T: [ -0.176862020, 0.005069763, 0.030139100 ]
+            surface_pressure: 101325.0
+            pressure_timeout: 0.25
+            fluid_density: 1025.0
+            gravity: 9.80665
+            pressure_cov: 4.0652529e4
+            innovation_gate_sigma: 0.0
+            surface_z: 0.0
+
+        magnetometer:
+            # 2026-12-09 sea_kit/tools/mag_calib.py on Dec 2 backnforth2sntry (45..1031 s, 360 s of turning):
+            #  - the vehicle publishes TESLA (|m| ~ 3.3e-5). The April values were in uT (hard iron ~89 "T"), so the
+            #    corrected field was a constant vector that never turned: garbage heading (reversed turns, mirrored paths).
+            #  - axes: identity (same as /auv/imu/data_raw), clearly best (error 0.76 vs 1.29 for the next one).
+            #  - hard iron from the fit, soft iron ISOTROPIC (the ellipse fit was spoiled by local disturbances).
+            #  - the field is strongly disturbed near structures (|m| varies 11 uT rms, heading scatter 14 deg rms):
+            #    hence the loose mag_cov (9.2 uT)^2 and the 3-sigma gate.
+            #  - ON since 2026-12-09 20:45: backnforth2sntry from 460 s (570 s): with it the Earth-field direction in the
+            #    SLAM map stays within +-27 deg and UGPS rms 6.1 m; WITHOUT it the map heading slid +243 deg (SLAM fought
+            #    the gyro at ~0.5 deg/s) and UGPS rms 16.8 m. (sea_kit/tools/run_diag.py section 6.)
+            enable: false
+            topic: "/auv/imu/magnetic_field"
+            extrinsic_R: [ 1.0, 0.0, 0.0,
+                           0.0, 1.0, 0.0,
+                           0.0, 0.0, 1.0 ]
+            hard_iron_offset: [ 5.283e-06, 4.792e-07, 1.156e-05 ]
+            soft_iron_matrix: [ 1.0, 0.0, 0.0,
+                                0.0, 1.0, 0.0,
+                                0.0, 0.0, 1.0 ]
+            mag_cov: 8.41e-11
+            heading_cov_floor: 1.0e-6
+            innovation_gate_sigma: 3.0
+            mag_timeout: 0.25
+
+        publish:
+            path_en:  true
+            scan_publish_en:  true
+            dense_publish_en: true
+            scan_bodyframe_pub_en: true
+
+        visual:
+            enabled: true
+            img_topic: "/camera/image_raw"
+            # Real camera over the tether: best effort avoids stalls when frames drop.
+            image_reliable: false
+
+            # DEFAULT = 1280x720 (all bags except Dec 1 'cali', which is 1920x1080: run_slam_live.sh --cam1080).
+            # 720p, 2026-12-07: sea_kit/tools/intrinsics_from_jig.py (joint jig bundle adjustment), k1 0.022 not modelled.
+            # 1080p cross-check on the Dec 1 'cali' bag: fx=fy 1046.2, cx 944.7, cy 516.4 = 1.5 x the 720p values within 1 sigma.
+            fx: 975.3634442928654
+            fy: 973.5932050291025
+            cx: 618.7855491266869
+            cy: 381.0446927323722
+            image_width: 1280
+            image_height: 720
+
+            # camera (OpenCV optical) <- sonar: SVIn+ Kalibr T_SC + PnP T_SL (inv(T_SC) T_SL), NOT the Argo solve
+            # (calibration_moved/review/review_result.yaml: 79 marker-slab pairs in 64 frames, +-0.3 deg / 0.4 cm):
+            # sonar 15.3 cm above, 8.1 cm in front of, 3.3 cm left of the camera; rolled 90, pitched ~23 deg down.
+            # Previous rough guess: R [0,-1,0; 0.173648,0,-0.984808; 0.984808,0,0.173648], T [0,-0.10,-0.15].
+            extrinsic_R_cam_sonar: [ -0.10731369, -0.98956836,  0.09611568,
+                                     -0.38669937, -0.04751825, -0.92098079,
+                                      0.91594070, -0.13600172, -0.37756610 ]
+            extrinsic_T_cam_sonar: [ 0.01267822, 0.21963634, 0.10083565 ]
+            distortion: [ -0.257822225559583, 0.12868864204607128, -0.00023320793452834238, -0.00018570825119829318 ]
+            undistort_alpha: 0.0
+
+            # Front end that worked best in the sim matrix ("full" arm).
+            front_end: "sonar_klt"
+            enhance: "stretch_clahe"
+            clahe_clip: 2.0
+            depth_scan: "previous"
+            sonar_seed_spacing_px: 3.0
+            sonar_seed_min_gradient: 0.0
+            sonar_seed_max: 1500
+            max_features: 300
+            feature_quality: 0.01
+            min_feature_distance: 12.0
+            image_scale: 0.5
+            max_fb_error_px: 1.5
+            min_tracked_features: 30
+            min_depth_features: 12
+            max_reprojection_error_px: 3.0
+            max_translation_per_frame_m: 1.0
+            # Visual QUALITY GATE (thesis). Thresholds CALIBRATED 2026-12-10 on Dec 2 backnforth2sntry (460 s -> end) with
+            # sea_kit/tools/gate_eval.py --sweep 0.05: every PnP measurement logged with the camera at zero weight and the
+            # gate off (1795), compared with the filter's camera-independent prediction (IMU + DVL + pressure + mag + sonar);
+            # BAD = error > 0.3 m/s. Search = keep the most GOOD with <= 5 % BAD among the accepted. Result:
+            #   no gate: 51 % BAD, median error 0.31 m/s  ->  gate: 5 % BAD, median 0.047 m/s; recall 97 %, 52 % of GOOD kept.
+            # The camera-vs-gyro rotation check does most of it (92 % of BAD caught alone); it relies on the calibrated
+            # camera<-sonar<-IMU rotation and the camera time offset. The sim defaults (sharpness 10, reproj 1 px, gyro off)
+            # kept only 22 % of GOOD on sea images. TO DO: validate unchanged on Dec 1 final_error_horz.
+            # gate_mode: quality | innovation (legacy A/B) | none (log everything, use everything).
+            gate_mode: "quality"
+            gate_min_inliers: 75
+            gate_min_inlier_ratio: 0.0
+            gate_max_reproj_px: 1.5
+            gate_min_sharpness: 6.0
+            gate_min_contrast: 10.0
+            gate_max_speed: 2.0
+            gate_max_gyro_deg: 0.75
+            gate_min_dt: 0.0           # s; reject image pairs stamped closer than this (laggy camera), 0 = off
+            update_mode: "velocity"     # velocity (loose, default) | reprojection (tight, branch thesis/tight-visual)
+            reproj_sigma_px: 1.0        # tight: pixel noise per feature (tracking image px)
+            reproj_depth_sigma: 0.03    # tight: sonar depth noise of the previous-frame point [m]
+            reproj_chi2: 5.991          # tight: per-feature chi-square gate (2 dof, 95 %)
+            reproj_max_features: 80     # tight: features used per frame (evenly subsampled)
+            reproj_min_features: 10     # tight: fewer survivors -> no update
+            gate_max_residual: 0.0
+
+            # Camera was ~3 Hz in April against a ~6 Hz sonar, and its stamps may lag: loose timing.
+            # The visual module pairs images by HEADER stamp; if topic_health.py reports zero camera
+            # stamps, vision cannot work live (sonar + DVL still run).
+            max_image_dt: 0.5
+            max_image_age: 0.5
+            time_offset: 0.0   # camera capture time = image stamp + this (s); tools/cam_time_offset.py
+
+            # Weak weight on purpose (rough extrinsic, placeholder intrinsics): ~sigma_v 0.3 m/s at
+            # 6 Hz sonar. Tighten after calibration (the sim optimum was 3e-5 at 4 Hz).
+            position_cov: 3.0e-3
+            innovation_gate_sigma: 3.0
+            debug_csv: ""
+            debug_features: ""
+
+        pcd_save:
+            pcd_save_en: true
+            interval: -1
