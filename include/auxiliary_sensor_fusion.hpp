@@ -209,6 +209,12 @@ public:
         node.declare_parameter<double>("magnetometer.mag_cov", 1849.0);
         node.declare_parameter<double>("magnetometer.heading_cov_floor", 1e-6);
         node.declare_parameter<double>("magnetometer.innovation_gate_sigma", 3.0);
+        // 2026-12-21: field-strength gate. A reading whose calibrated |m| is more than field_norm_tol (fraction)
+        // away from field_norm (Tesla, open-water value) is skipped, also for the heading reference. Steel
+        // structures (the dock) distort the field so that the heading looks plausible but is wrong; the
+        // innovation gate does not catch that. field_norm 0 = off (old behaviour).
+        node.declare_parameter<double>("magnetometer.field_norm", 0.0);
+        node.declare_parameter<double>("magnetometer.field_norm_tol", 0.15);
         node.declare_parameter<double>("magnetometer.mag_timeout", 0.5);
         node.declare_parameter<std::string>("magnetometer.debug_csv_path", "");
     }
@@ -280,6 +286,8 @@ public:
         node.get_parameter_or<double>("magnetometer.mag_cov", mag_cov_, 1849.0);
         node.get_parameter_or<double>("magnetometer.heading_cov_floor", mag_heading_cov_floor_, 1e-6);
         node.get_parameter_or<double>("magnetometer.innovation_gate_sigma", mag_innovation_gate_sigma_, 3.0);
+        node.get_parameter_or<double>("magnetometer.field_norm", mag_field_norm_, 0.0);
+        node.get_parameter_or<double>("magnetometer.field_norm_tol", mag_field_norm_tol_, 0.15);
         node.get_parameter_or<double>("magnetometer.mag_timeout", mag_timeout_, 0.5);
         node.get_parameter_or<std::string>("magnetometer.debug_csv_path", mag_debug_csv_path_, "");
 
@@ -1328,6 +1336,17 @@ private:
         const V3D measured = mag_corrected(msg);
         const double yaw_before = yaw_from_state(state);
 
+        if (mag_field_norm_ > 0.0 &&
+            std::abs(measured.norm() - mag_field_norm_) > mag_field_norm_tol_ * mag_field_norm_)
+        {
+            // disturbed field (near steel structures): neither update nor collect the heading reference
+            write_mag_debug_row(msg, measured, {}, 0.0, 0.0, 0.0,
+                                V3D::Zero(), V3D::Zero(), V3D::Zero(),
+                                false, "field_strength", yaw_before, yaw_before,
+                                0.0, 0.0, 0.0);
+            return false;
+        }
+
         const char *reference_reason = "reference_initializing";
         if (!collect_mag_reference_sample(state, measured, reference_reason))
         {
@@ -1569,6 +1588,8 @@ private:
     double mag_cov_ = 1849.0;
     double mag_heading_cov_floor_ = 1e-6;
     double mag_innovation_gate_sigma_ = 3.0;
+    double mag_field_norm_ = 0.0;      // [T] expected calibrated |m|; 0 = field-strength gate off
+    double mag_field_norm_tol_ = 0.15; // allowed relative deviation
     static constexpr int kMagReferenceSamples = 20;
     V3D mag_reference_sum_local_ = V3D::Zero();
     std::vector<V3D> mag_reference_samples_local_;

@@ -132,6 +132,8 @@
             mag_cov: 8.41e-11
             heading_cov_floor: 1.0e-6
             innovation_gate_sigma: 3.0
+            field_norm: 0.0          # [T] open-water calibrated |m| (Dec 2 backnforth: 3.9e-5); 0 = field-strength gate off
+            field_norm_tol: 0.15     # skip readings more than 15 % off field_norm (dock / structures)
             mag_timeout: 0.25
 
         publish:
