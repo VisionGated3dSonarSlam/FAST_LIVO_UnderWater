@@ -309,7 +309,7 @@ public:
 				seg_SO3(i) = -1 * f_(dim + i) * dt;
 			}
 			MTK::SO3<scalar_type> res;
-			res.w() = MTK::exp<scalar_type, 3>(res.vec(), seg_SO3, scalar_type(1/2));
+			res.w() = MTK::exp<scalar_type, 3>(res.vec(), seg_SO3, scalar_type(0.5));
 		#ifdef USE_sparse
 			res_temp_SO3 = res.toRotationMatrix();
 			for(int i = 0; i < 3; i++){
@@ -341,7 +341,7 @@ public:
 			}
 			MTK::vect<2, scalar_type> vec = MTK::vect<2, scalar_type>::Zero();
 			MTK::SO3<scalar_type> res;
-			res.w() = MTK::exp<scalar_type, 3>(res.vec(), seg_S2, scalar_type(1/2));
+			res.w() = MTK::exp<scalar_type, 3>(res.vec(), seg_S2, scalar_type(0.5));
 			Eigen::Matrix<scalar_type, 2, 3> Nx;
 			Eigen::Matrix<scalar_type, 3, 2> Mx;
 			x_.S2_Nx_yy(Nx, idx);
@@ -1872,7 +1872,7 @@ public:
 					}
 					res_temp_SO3 = MTK::A_matrix(seg_SO3).transpose();
 					for(int i = 0; i < n; i++){
-						L_. template block<3, 1>(idx, i) = res_temp_SO3 * (P_. template block<3, 1>(idx, i)); 
+						L_. template block<3, 1>(idx, i) = res_temp_SO3 * (L_. template block<3, 1>(idx, i));
 					}
 					// if(n > dof_Measurement)
 					// {
@@ -1905,10 +1905,10 @@ public:
 					Eigen::Matrix<scalar_type, 2, 3> Nx;
 					Eigen::Matrix<scalar_type, 3, 2> Mx;
 					x_.S2_Nx_yy(Nx, idx);
-					x_propagated.S2_Mx(Mx, seg_S2, idx);
+					x_before.S2_Mx(Mx, seg_S2, idx);
 					res_temp_S2 = Nx * Mx; 
 					for(int i = 0; i < n; i++){
-						L_. template block<2, 1>(idx, i) = res_temp_S2 * (P_. template block<2, 1>(idx, i)); 
+						L_. template block<2, 1>(idx, i) = res_temp_S2 * (L_. template block<2, 1>(idx, i));
 					}
 					// if(n > dof_Measurement)
 					// {

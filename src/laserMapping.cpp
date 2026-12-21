@@ -141,6 +141,7 @@ uwfl2::LidarScanQualityPolicy lidar_scan_quality{1, 1};
 bool   point_selected_surf[100000] = {0};
 bool   flg_first_scan = true, flg_exit = false, flg_EKF_inited;
 bool auxiliary_fusion_enabled = false;
+bool whiten_sonar = false;
 bool sonar_adaptive_registration = false;
 constexpr std::size_t sonar_map_point_budget = 200000;
 uwfl2::SonarMapUncertainty sonar_map_uncertainty(sonar_map_point_budget);
@@ -815,7 +816,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         /*** Measuremnt: distance to the closest surface/corner ***/
         ekfom_data.h(i) = -norm_p.intensity;
 
-        if (auxiliary_fusion_enabled)
+        if (whiten_sonar)
         {
             // The underwater path supports separate horizontal and vertical
             // scan covariance by whitening each point-to-plane residual.
@@ -1592,7 +1593,8 @@ private:
             initial_gravity_estimate = G_m_s2;
         }
         aux_fusion_.load_parameters(*this);
-        p_imu->set_level_initial_frame(aux_fusion_.mag_enabled());
+        p_imu->set_level_initial_frame(true);
+        whiten_sonar = aux_fusion_.dvl_enabled() || aux_fusion_.pressure_enabled();
         auxiliary_fusion_enabled = aux_fusion_.dvl_enabled() ||
                                    aux_fusion_.pressure_enabled() ||
                                    aux_fusion_.mag_enabled();
@@ -2137,6 +2139,10 @@ private:
         add("aux_considered", std::to_string(aux_considered_count_));
         add("aux_applied", std::to_string(aux_applied_count_));
         add("magnetometer_considered", std::to_string(mag_considered_count_));
+        add("heading_reference", aux_fusion_.reference.available ?
+            "ENU" : "unavailable");
+        add("mag_independent", std::to_string(aux_fusion_.independent));
+        add("mag_unbracketed", std::to_string(mag_unbracketed_));
         add("magnetometer_applied", std::to_string(mag_applied_count_));
         add("pressure_applied", std::to_string(pressure_applied_count_));
         add("aux_late_dropped", std::to_string(late_aux_count_));
@@ -2326,6 +2332,8 @@ private:
                 imu_only_measure = sync_imu_only_packages(Measures) == ImuPacketResult::Ready;
                 has_measurement = imu_only_measure;
             }
+            if (has_measurement)
+                input_buffers_.reserved_imu_until = Measures.lidar_end_time;
         }
 
         if(has_measurement)
@@ -2374,12 +2382,12 @@ private:
                 p_imu->Process(Measures, kf, feats_undistort);
                 if (!p_imu->IsInitialized())
                 {
-                    input_buffers_.last_processed_time = Measures.lidar_end_time;
+                    input_buffers_.SetProcessedTime(Measures.lidar_end_time);
                     update_state_outputs();
                     return;
                 }
                 process_begin_time = p_imu->InitializationTime();
-                input_buffers_.last_processed_time = process_begin_time;
+                input_buffers_.SetProcessedTime(process_begin_time);
                 imu_observation_calendar_.Reset(process_begin_time);
                 if (auxiliary_fusion_enabled)
                 {
@@ -2424,8 +2432,28 @@ private:
                 imu_observation_calendar_.Take(Measures.imu, Measures.lidar_end_time);
             struct Event { double timestamp; bool attitude; std::size_t index; };
             std::vector<Event> events;
+            // Magnetic events use existing IMU boundaries. A magnetic-only
+            // split would otherwise change dt² Q and the deskew history.
             for (std::size_t i = 0; i < timed_measurements.size(); ++i)
-                events.push_back({timed_measurements[i].timestamp, false, i});
+            {
+                auto &m = timed_measurements[i];
+                if (m.kind == AuxiliarySensorFusion::MeasurementKind::Magnetometer)
+                {
+                    const auto next = std::lower_bound(Measures.imu.begin(), Measures.imu.end(),
+                        m.timestamp, [](const auto &a, double t){return get_time_sec(a->header.stamp)<t;});
+                    // A partial prediction may be recomputed in the next packet.
+                    // Never move its anchor for a compass-only correction.
+                    if (next == Measures.imu.end() ||
+                        get_time_sec((*next)->header.stamp)>Measures.lidar_end_time)
+                    {
+                        ++mag_unbracketed_;
+                        continue;
+                    }
+                    const double boundary = get_time_sec((*next)->header.stamp);
+                    m.lag = std::max(0.,boundary-m.timestamp);
+                }
+                events.push_back({m.timestamp+ m.lag, false, i});
+            }
             for (std::size_t i = 0; i < observations.size(); ++i)
                 events.push_back({observations[i].timestamp, true, i});
             // Equal-time auxiliary events retain their order, followed by IMU observations.
@@ -2466,7 +2494,7 @@ private:
                     if (event.attitude)
                     {
                         const auto &window = observations[event.index].samples;
-                        const bool orientation = !aux_fusion_.mag_enabled() &&
+                        const bool orientation = !aux_fusion_.scalar_aiding() &&
                             apply_imu_orientation_update(window.back(), filter, p_imu->HasFixedGravityDirection());
                         const bool tilt = apply_accel_attitude_update(
                             window, filter,
@@ -2482,6 +2510,17 @@ private:
                     if (measurement.kind == AuxiliarySensorFusion::MeasurementKind::Magnetometer)
                     {
                         ++mag_considered_count_;
+                        const auto &ref = aux_fusion_.reference;
+                        if (ref.available && ref.version != published_version_) {
+                            published_version_ = ref.version;
+                            geometry_msgs::msg::TransformStamped tf;
+                            tf.header.stamp = get_ros_time(event.timestamp);
+                            tf.header.frame_id = "camera_init";
+                            tf.child_frame_id = "ENU";
+                            tf.transform.rotation.z = -std::sin(ref.yaw()/2);
+                            tf.transform.rotation.w = std::cos(ref.yaw()/2);
+                            static_tf_broadcaster_->sendTransform(tf);
+                        }
                         if (applied) ++mag_applied_count_;
                     }
                     if (applied && measurement.kind == AuxiliarySensorFusion::MeasurementKind::Pressure)
@@ -2502,7 +2541,8 @@ private:
             processing_stage_.store(3, std::memory_order_relaxed);
             if (auxiliary_fusion_enabled)
                 aux_fusion_.warn_timeouts(*this, Measures.lidar_end_time);
-            input_buffers_.last_processed_time = Measures.lidar_end_time;
+            aux_fusion_.reference.age(Measures.lidar_end_time,aux_fusion_.period());
+            input_buffers_.SetProcessedTime(Measures.lidar_end_time);
             update_state_outputs();
             processing_stage_.store(4, std::memory_order_relaxed);
 
@@ -2663,7 +2703,7 @@ private:
             double solve_H_time = 0;
 
             const double lidar_update_cov =
-                (auxiliary_fusion_enabled || sonar_adaptive_registration) ? 1.0 : LASER_POINT_COV_XY;
+                (whiten_sonar || sonar_adaptive_registration) ? 1.0 : LASER_POINT_COV_XY;
             lidar_update_max_effective_features = 0;
             uwfl2::LidarUpdateTransaction<MainEkf> lidar_transaction(kf);
             const auto sonar_prior = kf.get_x();
@@ -2754,7 +2794,6 @@ private:
             /*** add the feature points to map kdtree ***/
             if (sonar_adaptive_registration) lasermap_fov_segment();
             lidar_update_result.map_points_inserted = map_incremental();
-
             if (loop_closure_)
             {
                 ++active_tree_generation_;
@@ -4352,6 +4391,8 @@ private:
     std::size_t imu_observation_count_ = 0;
     std::size_t aux_considered_count_ = 0;
     std::size_t aux_applied_count_ = 0;
+    int published_version_ = 0;
+    std::size_t mag_unbracketed_ = 0;
     std::size_t mag_considered_count_ = 0;
     std::size_t mag_applied_count_ = 0;
     std::size_t pressure_applied_count_ = 0;

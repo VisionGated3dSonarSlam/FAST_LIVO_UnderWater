@@ -173,21 +173,34 @@ Visualization Manager:
         Value: /uwfl2_lc/markers
       Value: true
     - Class: rviz_default_plugins/TF
-      Enabled: false
+      Enabled: true
       Filter (blacklist): ""
       Filter (whitelist): ""
       Frame Timeout: 15
       Frames:
         All Enabled: false
+        body:
+          Value: false
+        camera_init:
+          Value: false
+        ENU:
+          Value: true
+        sonar_frame:
+          Value: false
       Marker Scale: 3
       Name: TF
       Show Arrows: true
       Show Axes: true
       Show Names: true
       Tree:
-        {}
+        camera_init:
+          body:
+            sonar_frame:
+              {}
+          ENU:
+            {}
       Update Interval: 0
-      Value: false
+      Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true
       Max Value: 1
@@ -248,25 +261,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 14.597699165344238
+      Distance: 23.24231719970703
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: -1.9419375658035278
-        Y: 3.66682505607605
-        Z: -3.977464437484741
+        X: 0.37471798062324524
+        Y: -0.9064066410064697
+        Z: -3.978158712387085
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.5247973203659058
+      Pitch: 1.0947967767715454
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz_default_plugins)
-      Yaw: 5.745508670806885
+      Yaw: 3.025460720062256
     Saved: ~
 Window Geometry:
   Camera:

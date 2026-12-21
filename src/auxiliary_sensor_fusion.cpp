@@ -6,6 +6,9 @@ void AuxiliarySensorFusion::declare_parameters(rclcpp::Node &node)
     node.declare_parameter<std::string>("dvl.topic", "/auv/dvl");
     node.declare_parameter<std::vector<double>>("dvl.translation", {-0.079, -0.09691, -0.25938});
     node.declare_parameter<std::vector<double>>("dvl.rotation", {0.0, 0.0, 0.0});
+    node.declare_parameter<std::string>("magnetometer.mode", "alignment_only");
+    node.declare_parameter<std::vector<double>>("magnetometer.soft_iron_matrix",
+        {1.,0.,0.,0.,1.,0.,0.,0.,1.});
     node.declare_parameter<double>("dvl.frequency", 15.0);
     node.declare_parameter<double>("dvl.max_transport_delay", 0.0);
 
@@ -112,7 +115,16 @@ void AuxiliarySensorFusion::load_parameters(rclcpp::Node &node)
     std::vector<double> mag_rotation;
     node.get_parameter_or<std::vector<double>>(
         "magnetometer.rotation", mag_rotation, {0.0, 0.0, 0.0});
-    mag_sensor_to_body_ = uwfl2::rotation_from_rpy_degrees(mag_rotation);
+    const auto mode = node.get_parameter("magnetometer.mode").as_string();
+    scalar_ = mode == "scalar";
+    if (!scalar_ && mode != "alignment_only")
+        throw std::invalid_argument("magnetometer.mode must be alignment_only or scalar");
+    const auto soft = node.get_parameter("magnetometer.soft_iron_matrix").as_double_array();
+    if (soft.size()!=9) throw std::invalid_argument("Expected 9 soft-iron entries");
+    const M3D S = Eigen::Map<const Eigen::Matrix<double,3,3,Eigen::RowMajor>>(soft.data());
+    if (!S.allFinite() || !S.isApprox(S.transpose()) || S.llt().info()!=Eigen::Success)
+        throw std::invalid_argument("Expected a symmetric positive definite soft-iron matrix");
+    mag_sensor_to_body_ = uwfl2::rotation_from_rpy_degrees(mag_rotation)*S;
 
     if (!std::isfinite(dvl_frequency_) || dvl_frequency_ <= 0.0)
     {
@@ -233,8 +245,13 @@ bool AuxiliarySensorFusion::apply_timed_measurement(
             return measurement.pressure &&
                    apply_pressure_update(*measurement.pressure, kf);
         case MeasurementKind::Magnetometer:
-            return mag_enable_ && measurement.magnetometer &&
-                   apply_mag_update(*measurement.magnetometer, kf);
+        {
+            if (!mag_enable_ || !measurement.magnetometer || measurement.lag > .020 ||
+                (measurement.lag > 0 && !imu_sample.valid)) return false;
+            const V3D delta = -measurement.lag * (imu_sample.raw_gyro - kf.get_x().bg);
+            return apply_mag_update(*measurement.magnetometer, kf,
+                                    delta.norm() > 0 ? M3D(Eigen::AngleAxisd(delta.norm(),delta.normalized())) : M3D::Identity());
+        }
     }
     return false;
 }
@@ -813,7 +830,7 @@ std::vector<AuxiliarySensorFusion::PressureMsg::ConstSharedPtr> AuxiliarySensorF
     return messages;
 }
 
-void AuxiliarySensorFusion::dvl_callback(const DvlMsg::ConstSharedPtr msg)
+void AuxiliarySensorFusion::dvl_callback(DvlMsg::ConstSharedPtr msg)
 {
     const double timestamp = get_time_sec(msg->header.stamp);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -891,9 +908,7 @@ void AuxiliarySensorFusion::mag_callback(const MagMsg::ConstSharedPtr msg)
     {
         mag_buffer_.clear();
         last_mag_raw_valid_ = false;
-        mag_last_sample_time_ = -1.0;
-        mag_startup_sum_.setZero();
-        mag_startup_count_ = 0;
+
     }
     last_timestamp_mag_ = timestamp;
     // Some drivers republish one hardware reading at the IMU rate with a
@@ -938,68 +953,27 @@ std::vector<AuxiliarySensorFusion::MagMsg::ConstSharedPtr> AuxiliarySensorFusion
     return messages;
 }
 
-bool AuxiliarySensorFusion::apply_mag_update(const MagMsg &msg, Ekf &kf)
+bool AuxiliarySensorFusion::apply_mag_update(const MagMsg &msg, Ekf &kf, const M3D &back)
 {
-    const V3D measured = magnetic_field_body(msg);
-    const state_ikfom state = kf.get_x();
-    double field_noise_scale = 1.0;
     const double timestamp = get_time_sec(msg.header.stamp);
-    const double norm = measured.norm();
+    const V3D body = magnetic_field_body(msg);
+    if (!cadence.take(timestamp, body, period())) return false;
+    ++independent;
+    const V3D measured = back * body;
+    const auto state = kf.get_x();
     const M3D R = state.rot.toRotationMatrix();
-    const V3D local = R * measured;
-    // Startup levels camera_init. The compass only resolves yaw relative to Up.
     const V3D up = V3D::UnitZ();
-    V3D horizontal_reference;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        // A ROS publisher can interpolate one hardware update into many samples.
-        // Use the configured independent-sample period and cap high-rate streams.
-        if (timestamp - mag_last_sample_time_ < std::max(0.09, mag_timeout_))
-            return false;
-        mag_last_sample_time_ = timestamp;
-        if (!local.allFinite() ||
-            norm < 15e-6 || norm > 110e-6 ||
-            (local - up * up.dot(local)).norm() < 5e-6)
-            return false;
-
-        if (mag_expected_field_.x() > 0.0)
-        {
-            field_noise_scale = underwater_fastlio::magnetometer::field_variance_scale(
-                measured, R.transpose() * up, mag_expected_field_);
-            if (field_noise_scale <= 0.0)
-                return false;
-        }
-
-        if (!mag_horizontal_reference_)
-        {
-            if (mag_startup_count_ > 0)
-            {
-                const V3D mean = mag_startup_sum_ / mag_startup_count_;
-                if (!underwater_fastlio::magnetometer::reference_sample_is_inlier(
-                        local, mean, std::max(5, mag_startup_count_)))
-                {
-                    mag_startup_sum_.setZero();
-                    mag_startup_count_ = 0;
-                }
-            }
-            mag_startup_sum_ += local;
-            if (++mag_startup_count_ < kMagReferenceSamples)
-                return false;
-            const V3D startup_mean = mag_startup_sum_ / mag_startup_count_;
-            const V3D horizontal = startup_mean - up * up.dot(startup_mean);
-            if (horizontal.norm() < 5e-6)
-                return false;
-            mag_horizontal_reference_ = horizontal.normalized();
-            mag_reference_field_norm_ = startup_mean.norm();
-            return true;
-        }
-
-        if (mag_expected_field_.x() <= 0.0 &&
-            std::abs(norm - mag_reference_field_norm_) > 0.35 * mag_reference_field_norm_)
-            return false;
-        horizontal_reference = *mag_horizontal_reference_;
+    double field_noise_scale = 1.;
+    if (mag_expected_field_.x() > 0.) {
+        field_noise_scale = underwater_fastlio::magnetometer::field_variance_scale(
+            measured, R.transpose()*up, mag_expected_field_);
+        if (field_noise_scale <= 0.) return reference.reject();
     }
-
+    const int prior_version = reference.version;
+    if (!reference.observe(timestamp, R*measured, period())) return false;
+    // A commit consumes the last qualification sample exactly once.
+    if (!scalar_ || reference.version != prior_version) return false;
+    const V3D &horizontal_reference = reference.north;
     const auto observation = underwater_fastlio::magnetometer::evaluate(
         R, measured, horizontal_reference, up);
     if (!observation.valid)
@@ -1007,7 +981,7 @@ bool AuxiliarySensorFusion::apply_mag_update(const MagMsg &msg, Ekf &kf)
         return false;
     }
 
-    const M3D field_covariance = mag_cov_ * M3D::Identity();
+    const M3D field_covariance = mag_cov_ * back * mag_sensor_to_body_ * mag_sensor_to_body_.transpose() * back.transpose();
     double heading_covariance =
         (observation.magnetic_jacobian * field_covariance *
          observation.magnetic_jacobian.transpose())(0, 0) * field_noise_scale;

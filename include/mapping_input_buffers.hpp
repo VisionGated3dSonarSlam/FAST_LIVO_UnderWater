@@ -62,7 +62,14 @@ struct MappingInputBuffers
     double last_timestamp_lidar = 0.0;
     double last_timestamp_imu = -1.0;
     double first_timestamp_imu = -1.0;
+    // A packet handed to propagation already owns its IMU interval.
+    double reserved_imu_until = -1.0;
     double last_processed_time = -1.0;
+    void SetProcessedTime(double timestamp)
+    {
+        std::lock_guard<std::mutex> lock(mtx_buffer);
+        last_processed_time = timestamp;
+    }
     double last_scan_end_time = -1.0;
     double lidar_mean_scantime = 0.0;
     int scan_num = 0;

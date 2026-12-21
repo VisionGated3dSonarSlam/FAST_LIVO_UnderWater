@@ -1,11 +1,15 @@
 #include "mapping_input_buffers.hpp"
+#include <cstdlib>
 
 namespace uwfl2
 {
 
 namespace
 {
-constexpr auto kTransportDrainGrace = std::chrono::milliseconds(250);
+// A recorded pause in delivery is not the end of an offline bag.
+// Keep live latency unchanged unless the replay harness opts in.
+const auto kTransportDrainGrace = std::chrono::milliseconds(
+    std::getenv("UWFL3_OFFLINE_REPLAY") ? 2000 : 250);
 }
 
 void MappingInputBuffers::ConfigureSonarStream(
@@ -14,8 +18,11 @@ void MappingInputBuffers::ConfigureSonarStream(
     sonar_stream_enabled = enabled;
     const double valid_frequency =
         std::isfinite(frequency_hz) && frequency_hz > 0.0 ? frequency_hz : 4.0;
-    sonar_missing_timeout =
-        kSensorMissingAfterPeriods / valid_frequency;
+    // The next scan can arrive 0.99 s after the previous acquisition.
+    // Allow one more 4 Hz period for jitter before IMU-only fallback.
+    constexpr double delivery_window = 1.25;
+    sonar_missing_timeout = std::max(
+        delivery_window, kSensorMissingAfterPeriods / valid_frequency);
 }
 
 bool MappingInputBuffers::NavigationPacketPrecedesSonar(
@@ -238,36 +245,45 @@ bool MappingInputBuffers::PushSonar(const PointCloudXYZI::Ptr &cloud, double tim
 void MappingInputBuffers::PushImu(const sensor_msgs::msg::Imu::ConstSharedPtr &message)
 {
     const double timestamp = get_time_sec(message->header.stamp);
-    mtx_buffer.lock();
-    const bool timestamp_regressed = timestamp < last_timestamp_imu;
-    if (timestamp_regressed)
+    std::lock_guard<std::mutex> lock(mtx_buffer);
+    if (timestamp == last_timestamp_imu)
+        return;
+
+    constexpr double rewind_threshold = 0.1;
+    const bool rewind = last_timestamp_imu - timestamp >= rewind_threshold;
+    std::lock_guard<std::mutex> prediction_lock(odometry_prediction_imu_mutex);
+    if (rewind)
     {
         imu_buffer.clear();
+        odometry_prediction_imu_buffer.clear();
         first_timestamp_imu = timestamp;
+    }
+    else if (timestamp < last_timestamp_imu)
+    {
+        // Only reorder samples in intervals still open to correction.
+        if (timestamp <= std::max(last_processed_time, reserved_imu_until))
+            return;
+        const auto before = [](const auto &sample, double t) {
+            return get_time_sec(sample->header.stamp) < t;
+        };
+        const auto pos = std::lower_bound(
+            imu_buffer.begin(), imu_buffer.end(), timestamp, before);
+        if (pos != imu_buffer.end() && get_time_sec((*pos)->header.stamp) == timestamp)
+            return;
+        imu_buffer.insert(pos, message);
+        auto &history = odometry_prediction_imu_buffer;
+        history.insert(std::lower_bound(history.begin(), history.end(), timestamp, before),
+                       message);
+        first_timestamp_imu = std::min(first_timestamp_imu, timestamp);
+        return;
     }
     if (first_timestamp_imu < 0.0)
-    {
         first_timestamp_imu = timestamp;
-    }
     last_timestamp_imu = timestamp;
     last_imu_receipt = Clock::now();
     imu_buffer.push_back(message);
-    {
-        std::lock_guard<std::mutex> prediction_lock(odometry_prediction_imu_mutex);
-        if (timestamp_regressed)
-        {
-            odometry_prediction_imu_buffer.clear();
-        }
-        odometry_prediction_imu_buffer.push_back(message);
-        // PredictionSamples prunes history only after the main filter has
-        // corrected beyond it.  A count-based rolling window is incorrect
-        // under accelerated replay: callbacks can fill the window before the
-        // front end reaches the corresponding sensor epoch, deleting the IMU
-        // sample that brackets the corrected state.  The queued future samples
-        // are shared pointers and are released as the correction frontier
-        // advances.
-    }
-    mtx_buffer.unlock();
+    // PredictionSamples prunes only after correction, retaining the bracket.
+    odometry_prediction_imu_buffer.push_back(message);
 }
 
 }  // namespace uwfl2

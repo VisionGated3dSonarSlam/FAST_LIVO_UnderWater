@@ -1,6 +1,7 @@
 #ifndef AUXILIARY_SENSOR_FUSION_HPP
 #define AUXILIARY_SENSOR_FUSION_HPP
 
+#include "october_heading.hpp"
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -48,6 +49,7 @@ public:
         DvlMsg::ConstSharedPtr dvl;
         PressureMsg::ConstSharedPtr pressure;
         MagMsg::ConstSharedPtr magnetometer;
+        double lag = 0.;
     };
 
     struct LateMeasurementCounts
@@ -112,6 +114,12 @@ public:
     bool dvl_enabled() const;
     bool pressure_enabled() const;
     bool mag_enabled() const;
+    bool scalar_aiding() const { return mag_enable_ && scalar_; }
+    // Accessed by the single propagation thread.
+    uwfl2::CompassReference reference;
+    uwfl2::CompassCadence cadence;
+    size_t independent = 0;
+    double period() const { return std::max(.09,mag_timeout_); }
     double dvl_b_init_cov() const;
     double pressure_b_init_cov() const;
 
@@ -221,7 +229,7 @@ private:
 
     std::vector<MagMsg::ConstSharedPtr> take_mag_measurements(double begin_time, double end_time);
 
-    bool apply_mag_update(const MagMsg &msg, Ekf &kf);
+    bool apply_mag_update(const MagMsg &msg, Ekf &kf, const M3D &back);
 
     bool dvl_enable_ = false;
     bool pressure_enable_ = false;
@@ -253,12 +261,7 @@ private:
     Eigen::Vector2d mag_expected_field_ = Eigen::Vector2d::Zero();
     V3D mag_hard_iron_ = V3D::Zero();
     M3D mag_sensor_to_body_ = M3D::Identity();
-    std::optional<V3D> mag_horizontal_reference_;
-    double mag_last_sample_time_ = -1.0;
-    double mag_reference_field_norm_ = 0.0;
-    V3D mag_startup_sum_ = V3D::Zero();
-    int mag_startup_count_ = 0;
-    static constexpr int kMagReferenceSamples = 20;
+    bool scalar_ = false;
     V3D last_mag_raw_ = V3D::Zero();
     bool last_mag_raw_valid_ = false;
     V3D dvl_T_ = V3D::Zero();

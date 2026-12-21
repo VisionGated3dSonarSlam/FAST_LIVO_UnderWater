@@ -8,7 +8,11 @@ diff --git a/ikd-Tree/ikd_Tree.h b/ikd-Tree/ikd_Tree.h
 diff --git a/ikd-Tree/ikd_Tree.cpp b/ikd-Tree/ikd_Tree.cpp
 --- a/ikd-Tree/ikd_Tree.cpp
 +++ b/ikd-Tree/ikd_Tree.cpp
-@@ -464,1 +464,26 @@
+@@ -1,1 +1,2 @@
+-#include "ikd_Tree.h"
++#include "ikd_Tree.h"
++#include <cstdlib>
+@@ -464,1 +465,26 @@
 +bool KD_TREE<PointType>::Snapshot_Points(PointVector &Storage, std::size_t maximum_points)
 +{
 +    // Frontend is the sole writer. Hold the rebuild pointer lock so the
@@ -35,3 +39,11 @@ diff --git a/ikd-Tree/ikd_Tree.cpp b/ikd-Tree/ikd_Tree.cpp
 +
 +template <typename PointType>
  void KD_TREE<PointType>::Box_Search(const BoxPointType &Box_of_Point, PointVector &Storage)
+@@ -739,3 +765,6 @@
+     KD_TREE_NODE *father_ptr;
+-    if ((*root)->TreeSize >= Multi_Thread_Rebuild_Point_Num)
++    // Replay must see the same logical map at every scan boundary.
++    static const bool offline = std::getenv("UWFL3_OFFLINE_REPLAY") != nullptr;
++    if (!offline &&
++        (*root)->TreeSize >= Multi_Thread_Rebuild_Point_Num)
+     {
