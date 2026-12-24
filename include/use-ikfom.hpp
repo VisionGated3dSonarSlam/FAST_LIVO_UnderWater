@@ -11,6 +11,25 @@ typedef MTK::S2<double, 981000042, 100000000, 1> S2;
 typedef MTK::vect<1, double> vect1;
 typedef MTK::vect<2, double> vect2;
 
+#ifdef UWFL_HAS_CLONE_STATE
+// thesis/sup-visual tight build (-DUWFL_TIGHT=ON): IMU pose cloned at the previous camera frame
+// (stochastic cloning), constant under the dynamics (get_f / df_dx rows stay zero, no process
+// noise), so the filter carries its cross-covariance with the current state automatically.
+MTK_BUILD_MANIFOLD(state_ikfom,
+((vect3, pos))
+((SO3, rot))
+((SO3, offset_R_L_I))
+((vect3, offset_T_L_I))
+((vect3, vel))
+((vect3, bg))
+((vect3, ba))
+((S2, grav))
+((vect3, b_dvl))
+((vect1, b_pressure))
+((vect3, clone_pos))
+((SO3, clone_rot))
+);
+#else
 MTK_BUILD_MANIFOLD(state_ikfom,
 ((vect3, pos))
 ((SO3, rot))
@@ -23,6 +42,7 @@ MTK_BUILD_MANIFOLD(state_ikfom,
 ((vect3, b_dvl))
 ((vect1, b_pressure))
 );
+#endif
 
 MTK_BUILD_MANIFOLD(input_ikfom,
 ((vect3, acc))
@@ -36,8 +56,15 @@ MTK_BUILD_MANIFOLD(process_noise_ikfom,
 ((vect3, nba))
 );
 
+#ifdef UWFL_HAS_CLONE_STATE
+static_assert(state_ikfom::DOF == 33,
+              "Tight build: FAST-LIO2, DVL bias, pressure bias and the cloned camera-frame pose.");
+// error-state indices of the clone (after b_pressure at 26)
+constexpr int kCloneBasePos = 0, kCloneBaseRot = 3, kClonePos = 27, kCloneRot = 30;
+#else
 static_assert(state_ikfom::DOF == 27,
               "Underwater state must contain FAST-LIO2, DVL bias, and pressure bias only.");
+#endif
 static_assert(process_noise_ikfom::DOF == 12,
               "Process noise must contain IMU and IMU-bias noise only.");
 

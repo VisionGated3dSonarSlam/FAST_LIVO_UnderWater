@@ -3,6 +3,7 @@
 #include <cmath>
 #include <optional>
 #include <vector>
+#include "uwfl_state_dof.hpp"
 #include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 
@@ -15,9 +16,9 @@ namespace uwfl2
 struct SonarResidualRow
 {
     double residual = 0.0, variance = 0.0;
-    Eigen::Matrix<double, 1, 27> jacobian = Eigen::Matrix<double, 1, 27>::Zero();
+    Eigen::Matrix<double, 1, UWFL_STATE_DOF> jacobian = Eigen::Matrix<double, 1, UWFL_STATE_DOF>::Zero();
     double Innovation() const { return -residual / std::sqrt(variance); }
-    Eigen::Matrix<double, 1, 27> WhitenedJacobian() const { return jacobian / std::sqrt(variance); }
+    Eigen::Matrix<double, 1, UWFL_STATE_DOF> WhitenedJacobian() const { return jacobian / std::sqrt(variance); }
 };
 
 struct SonarReferencePoint

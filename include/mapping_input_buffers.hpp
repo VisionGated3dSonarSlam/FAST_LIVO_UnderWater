@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 
 #include <algorithm>
 #include <chrono>
@@ -52,6 +53,11 @@ struct MappingInputBuffers
     std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> PredictionSamples(
         double prediction_time, double correction_time,
         double prediction_horizon);
+
+    // thesis/sup-visual deterministic replay: 0 = wall-clock drain detection
+    // (default, unchanged), 1 = never draining (input is stamp-gated),
+    // 2 = always draining (end of input, gate flushed).
+    std::atomic<int> drain_mode{0};
 
     std::mutex mtx_buffer;
     std::mutex odometry_prediction_imu_mutex;

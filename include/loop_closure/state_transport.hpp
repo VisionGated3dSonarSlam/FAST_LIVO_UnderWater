@@ -8,11 +8,12 @@
 #include <Eigen/Eigenvalues>
 
 #include "loop_closure/loop_closure_types.hpp"
+#include "uwfl_state_dof.hpp"
 
 namespace uwfl2::loop_closure
 {
 
-using Matrix27d = Eigen::Matrix<double, 27, 27>;
+using Matrix27d = Eigen::Matrix<double, UWFL_STATE_DOF, UWFL_STATE_DOF>;  // name kept; 33 in the tight build
 
 inline Matrix27d correction_transport_jacobian(
     const Eigen::Matrix3d &correction_rotation,
@@ -71,7 +72,7 @@ inline Matrix27d apply_pose_covariance_update(
                              noise_solver.eigenvalues().cwiseMax(1e-12).asDiagonal() *
                              noise_solver.eigenvectors().transpose();
 
-    Eigen::Matrix<double, 6, 27> H = Eigen::Matrix<double, 6, 27>::Zero();
+    Eigen::Matrix<double, 6, UWFL_STATE_DOF> H = Eigen::Matrix<double, 6, UWFL_STATE_DOF>::Zero();
     H.block<6, 6>(0, 0).setIdentity();
     const Matrix6d innovation_covariance =
         H * transported_covariance * H.transpose() + measurement_covariance;
@@ -80,7 +81,7 @@ inline Matrix27d apply_pose_covariance_update(
     {
         return Matrix27d::Constant(std::numeric_limits<double>::quiet_NaN());
     }
-    const Eigen::Matrix<double, 27, 6> gain =
+    const Eigen::Matrix<double, UWFL_STATE_DOF, 6> gain =
         transported_covariance * H.transpose() *
         innovation_solver.solve(Matrix6d::Identity());
     const Matrix27d identity = Matrix27d::Identity();

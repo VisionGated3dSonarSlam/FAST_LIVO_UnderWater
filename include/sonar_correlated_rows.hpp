@@ -28,7 +28,7 @@ struct SonarWhitenedSystem
 inline SonarWhitenedSystem WhitenSonarRows(const std::vector<SonarCorrelatedRow> &rows)
 {
     SonarWhitenedSystem result;
-    result.jacobian = Eigen::MatrixXd::Zero(rows.size(), 27);
+    result.jacobian = Eigen::MatrixXd::Zero(rows.size(), UWFL_STATE_DOF);
     result.innovation = Eigen::VectorXd::Zero(rows.size());
     std::map<std::array<double, 6>, std::vector<std::size_t>> groups;
     for (std::size_t i = 0; i < rows.size(); ++i)
@@ -60,7 +60,7 @@ inline SonarWhitenedSystem WhitenSonarRows(const std::vector<SonarCorrelatedRow>
         const Eigen::Matrix<double, 6, 6> root = plane_eigen.eigenvectors() *
             plane_eigen.eigenvalues().cwiseMax(0).cwiseSqrt().asDiagonal();
         if (root.squaredNorm() == 0) continue;
-        Eigen::MatrixXd low_rank(indices.size(), 6), values(indices.size(), 28);
+        Eigen::MatrixXd low_rank(indices.size(), 6), values(indices.size(), UWFL_STATE_DOF + 1);
         for (std::size_t j = 0; j < indices.size(); ++j)
         {
             const auto &row = rows[indices[j]];
@@ -70,8 +70,8 @@ inline SonarWhitenedSystem WhitenSonarRows(const std::vector<SonarCorrelatedRow>
             if (!std::isfinite(independent_variance) || independent_variance <= 0) return result;
             const double scale = 1 / std::sqrt(independent_variance);
             low_rank.row(j) = scale * factor;
-            values.row(j).head<27>() = scale * row.measurement.jacobian;
-            values(j, 27) = -scale * row.measurement.residual;
+            values.row(j).head<UWFL_STATE_DOF>() = scale * row.measurement.jacobian;
+            values(j, UWFL_STATE_DOF) = -scale * row.measurement.residual;
         }
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eigen(
             low_rank.transpose() * low_rank);
@@ -88,8 +88,8 @@ inline SonarWhitenedSystem WhitenSonarRows(const std::vector<SonarCorrelatedRow>
         if (!values.allFinite()) return result;
         for (std::size_t j = 0; j < indices.size(); ++j)
         {
-            result.jacobian.row(indices[j]) = values.row(j).head<27>();
-            result.innovation[indices[j]] = values(j, 27);
+            result.jacobian.row(indices[j]) = values.row(j).head<UWFL_STATE_DOF>();
+            result.innovation[indices[j]] = values(j, UWFL_STATE_DOF);
         }
     }
     result.valid = !rows.empty();

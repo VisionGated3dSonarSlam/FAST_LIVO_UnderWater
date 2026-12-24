@@ -76,6 +76,8 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <geometry_msgs/msg/vector3.hpp>
 #include "auxiliary_sensor_fusion.hpp"
+#include "visual_fusion.hpp"   // thesis/sup-visual
+#include "replay_reorder_gate.hpp"   // thesis/sup-visual deterministic replay
 #include "loop_closure/config_profile.hpp"
 #include "loop_closure/loop_closure_manager.hpp"
 #include "loop_closure/state_transport.hpp"
@@ -897,18 +899,88 @@ public:
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
                 lid_topic, lidar_qos,
                 [this](sensor_msgs::msg::PointCloud2::UniquePtr message) {
-                    enqueue_sonar(std::move(message));
+                    if (!replay_gate_.enabled())
+                    {
+                        enqueue_sonar(std::move(message));
+                        return;
+                    }
+                    double key = get_time_sec(message->header.stamp);
+                    try
+                    {
+                        const PointCloudTiming timing = p_pre->inspect_timing(*message);
+                        if (timing.has_point_time)
+                            key += timing.begin_offset_seconds;
+                    }
+                    catch (const std::exception &) {}
+                    auto held = std::make_shared<sensor_msgs::msg::PointCloud2::UniquePtr>(
+                        std::move(message));
+                    replay_gate_.push(key, uwfl2::ReplayReorderGate::Sonar,
+                        [this, held]() { enqueue_sonar(std::move(*held)); });
                 },
                 lidar_options);
         }
         sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(
             imu_topic, rclcpp::QoS(rclcpp::KeepLast(200000)),
             [this](sensor_msgs::msg::Imu::UniquePtr message) {
-                imu_cbk(std::move(message));
+                if (!replay_gate_.enabled())
+                {
+                    imu_cbk(std::move(message));
+                    return;
+                }
+                const double key = get_time_sec(message->header.stamp);
+                auto held = std::make_shared<sensor_msgs::msg::Imu::UniquePtr>(
+                    std::move(message));
+                replay_gate_.push(key, uwfl2::ReplayReorderGate::Imu,
+                    [this, held]() { imu_cbk(std::move(*held)); });
             }, sensor_options);
+        if (replay_gate_.enabled())
+        {
+            aux_fusion_.set_ingress_hook(
+                [this](double stamp, int rank, std::function<void()> deliver) {
+                    replay_gate_.push(stamp, rank, std::move(deliver));
+                });
+        }
         aux_fusion_.create_subscriptions(
             *this, dvl_callback_group_, pressure_callback_group_,
             magnetometer_callback_group_);
+        // thesis/sup-visual: camera ingress in its own group on the sensor executor (only when enabled).
+        if (visual_fusion_.enabled())
+        {
+            camera_callback_group_ = this->create_callback_group(
+                rclcpp::CallbackGroupType::MutuallyExclusive, false);
+            rclcpp::SubscriptionOptions camera_options;
+            camera_options.callback_group = camera_callback_group_;
+            bool image_reliable = true;
+            this->get_parameter_or<bool>("visual.image_reliable", image_reliable, true);
+            rclcpp::QoS image_qos = image_reliable
+                ? rclcpp::QoS(rclcpp::KeepLast(10)).reliable()
+                : rclcpp::SensorDataQoS();
+            if (replay_gate_.enabled())
+            {
+                // A 5-deep best-effort queue drops a varying set of frames
+                // under load; deep queue, same reliability as configured.
+                image_qos.keep_last(5000);
+                visual_fusion_.set_max_pending_images(2000);
+            }
+            sub_image_ = this->create_subscription<sensor_msgs::msg::Image>(
+                visual_img_topic, image_qos,
+                [this](const sensor_msgs::msg::Image::SharedPtr msg) {
+                    if (!replay_gate_.enabled())
+                    {
+                        visual_fusion_.push_image(*msg);
+                        return;
+                    }
+                    // keyed by CAPTURE time (header + visual.time_offset): the frame a scan selects (capture
+                    // <= scan end) is then always released before the IMU sample that lets the scan run
+                    replay_gate_.push(get_time_sec(msg->header.stamp) + visual_fusion_.time_offset(),
+                        uwfl2::ReplayReorderGate::Camera,
+                        [this, msg]() { visual_fusion_.push_image(*msg); });
+                },
+                camera_options);
+            RCLCPP_INFO(this->get_logger(), "Visual fusion subscribing to '%s' (%s), update mode %s",
+                        visual_img_topic.c_str(), image_reliable ? "reliable" : "best effort",
+                        visual_fusion_.reprojection_mode() ? "reprojection" : "velocity");
+        }
         if (corrected_map_publish_enabled_)
         {
             pubCorrectedMap_ =
@@ -968,11 +1040,17 @@ public:
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::duration<double>(
                     1.0 / odometry_publish_rate_hz));
+        // thesis/sup-visual: in deterministic replay the wall-timed predictor
+        // would make the published /Odometry samples depend on timing; publish
+        // the corrected state of every processed packet only.
+        if (!replay_gate_.enabled())
+        {
         prediction_timer_ = this->create_wall_timer(
             prediction_timer_period,
             std::bind(&LaserMappingNode::publish_high_rate_odometry_prediction,
                       this),
             prediction_callback_group_);
+        }
         map_save_srv_ = this->create_service<std_srvs::srv::Trigger>("map_save", std::bind(&LaserMappingNode::map_save_callback, this, std::placeholders::_1, std::placeholders::_2));
         if (loop_closure_)
         {
@@ -1056,6 +1134,33 @@ public:
             pressure_callback_group_, this->get_node_base_interface());
         sensor_executor_->add_callback_group(
             magnetometer_callback_group_, this->get_node_base_interface());
+        if (camera_callback_group_)   // thesis/sup-visual
+        {
+            sensor_executor_->add_callback_group(
+                camera_callback_group_, this->get_node_base_interface());
+        }
+        if (replay_gate_.enabled())   // thesis/sup-visual deterministic replay
+        {
+            replay_flush_callback_group_ = this->create_callback_group(
+                rclcpp::CallbackGroupType::MutuallyExclusive, false);
+            replay_flush_timer_ = this->create_wall_timer(
+                std::chrono::milliseconds(100),
+                [this]() {
+                    if (replay_gate_.flush_if_idle())
+                    {
+                        input_buffers_.drain_mode.store(2);
+                        RCLCPP_WARN(this->get_logger(),
+                            "replay.deterministic: input idle, flushed the gate "
+                            "(%lu messages released in total). Input rank:count@first_stamp "
+                            "(0 sonar 1 dvl 2 pressure 3/4 mag 5 camera 9 imu): %s",
+                            static_cast<unsigned long>(replay_gate_.released()),
+                            replay_gate_.summary().c_str());
+                    }
+                },
+                replay_flush_callback_group_);
+            sensor_executor_->add_callback_group(
+                replay_flush_callback_group_, this->get_node_base_interface());
+        }
         sensor_executor_thread_ = std::thread([this]() {
             sensor_executor_->spin();
         });
@@ -1439,6 +1544,41 @@ private:
         this->declare_parameter<bool>("loop_closure.enable", false);
         this->declare_parameter<string>("loop_closure.profile", "balanced");
         aux_fusion_.declare_parameters(*this);
+        // thesis/sup-visual: camera module ported from thesis/tight-visual. visual.enabled false (default)
+        // = no camera subscription, no camera update: the supervisor's behaviour unchanged.
+        this->declare_parameter<bool>("visual.enabled", false);
+        // thesis/sup-visual: deterministic replay (default off = unchanged behaviour).
+        this->declare_parameter<bool>("replay.deterministic", false);
+        // thesis/sup-visual diagnostic (default off = unchanged): log the cumulative world-z rotation
+        // (and gyro-bias z change) each update source applies, to find what drifts the heading.
+        this->declare_parameter<bool>("debug.yaw_ledger", false);
+        // thesis/sup-visual (default off = unchanged): the tight camera update may not change the gyro bias.
+        this->declare_parameter<bool>("visual.reproj_freeze_gyro_bias", false);
+        this->declare_parameter<double>("replay.horizon", 2.0);
+        this->declare_parameter<double>("replay.flush_after", 2.0);
+        this->declare_parameter<std::string>("visual.img_topic", "/IsaacSim/uw_camera/processed");
+        this->declare_parameter<double>("visual.fx", 1144.0834);
+        this->declare_parameter<double>("visual.fy", 1144.0834);
+        this->declare_parameter<double>("visual.cx", 960.0);
+        this->declare_parameter<double>("visual.cy", 540.0);
+        this->declare_parameter<int>("visual.image_width", 1920);
+        this->declare_parameter<int>("visual.image_height", 1080);
+        this->declare_parameter<std::vector<double>>("visual.extrinsic_R_cam_sonar", std::vector<double>());
+        this->declare_parameter<std::vector<double>>("visual.extrinsic_T_cam_sonar", std::vector<double>());
+        this->declare_parameter<int>("visual.max_features", 300);
+        this->declare_parameter<double>("visual.feature_quality", 0.01);
+        this->declare_parameter<double>("visual.min_feature_distance", 12.0);
+        this->declare_parameter<double>("visual.max_fb_error_px", 1.5);
+        this->declare_parameter<int>("visual.min_tracked_features", 30);
+        this->declare_parameter<int>("visual.min_depth_features", 12);
+        this->declare_parameter<double>("visual.max_reprojection_error_px", 3.0);
+        this->declare_parameter<double>("visual.max_translation_per_frame_m", 1.0);
+        this->declare_parameter<double>("visual.position_cov", 0.05);
+        this->declare_parameter<double>("visual.innovation_gate_sigma", 3.0);
+        this->declare_parameter<double>("visual.image_scale", 0.5);
+        this->declare_parameter<double>("visual.max_image_dt", 0.25);
+        // false restores the old best-effort SensorDataQoS; kept only for A/B comparison.
+        this->declare_parameter<bool>("visual.image_reliable", true);
 
     }
 
@@ -1593,6 +1733,28 @@ private:
             initial_gravity_estimate = G_m_s2;
         }
         aux_fusion_.load_parameters(*this);
+        visual_fusion_.load_parameters(*this);   // thesis/sup-visual
+        {
+            bool deterministic = false;
+            double horizon = 2.0, flush_after = 2.0;
+            this->get_parameter_or<bool>("replay.deterministic", deterministic, false);
+            this->get_parameter_or<bool>("debug.yaw_ledger", yaw_ledger_, false);
+            this->get_parameter_or<bool>("visual.reproj_freeze_gyro_bias", reproj_freeze_bg_, false);
+            this->get_parameter_or<double>("replay.horizon", horizon, 2.0);
+            this->get_parameter_or<double>("replay.flush_after", flush_after, 2.0);
+            replay_gate_.configure(deterministic, horizon, flush_after);
+            if (deterministic)
+            {
+                input_buffers_.drain_mode.store(1);
+                RCLCPP_WARN(this->get_logger(),
+                    "replay.deterministic: all sensor input released in stamp order, "
+                    "%.2f s behind the newest IMU stamp; flush after %.2f s of no input; "
+                    "high-rate prediction output off (corrected odometry only).",
+                    horizon, flush_after);
+            }
+        }
+        this->get_parameter_or<std::string>("visual.img_topic", visual_img_topic,
+                                            std::string("/camera/image_raw"));
         p_imu->set_level_initial_frame(true);
         whiten_sonar = aux_fusion_.dvl_enabled() || aux_fusion_.pressure_enabled();
         auxiliary_fusion_enabled = aux_fusion_.dvl_enabled() ||
@@ -2487,8 +2649,10 @@ private:
                         V3D(w.x, w.y, w.z) - gyro_bias, V3D(a.x, a.y, a.z));
                 }
             }
-            p_imu->Process(Measures, kf, feats_undistort, timestamps,
-                [&](std::size_t index, ImuProcess::Ekf &filter) {
+            const M3D yl_R0 = kf.get_x().rot.toRotationMatrix();
+            const double yl_bg0 = kf.get_x().bg[2];
+            double yl_ev_yaw = 0.0, yl_ev_bg = 0.0;
+            auto event_update = [&](std::size_t index, ImuProcess::Ekf &filter) -> bool {
                     const auto &event = events[index];
                     // A queued returning scan cannot hide the missing interval
                     // traversed by this propagation packet. Reporting uses the
@@ -2550,7 +2714,27 @@ private:
                         }
                     }
                     return applied;
+                };
+            p_imu->Process(Measures, kf, feats_undistort, timestamps,
+                [&](std::size_t index, ImuProcess::Ekf &filter) {
+                    if (!yaw_ledger_) return event_update(index, filter);
+                    const M3D Rb = filter.get_x().rot.toRotationMatrix();
+                    const double bgb = filter.get_x().bg[2];
+                    const bool r = event_update(index, filter);
+                    const state_ikfom xa = filter.get_x();
+                    const int k = events[index].attitude ? 1
+                        : 2 + static_cast<int>(timed_measurements[events[index].index].kind);
+                    yl_ev_yaw += yl_inc(Rb, xa.rot.toRotationMatrix());
+                    yl_ev_bg += xa.bg[2] - bgb;
+                    yl_add(k, Rb, bgb, xa);
+                    return r;
                 });
+            if (yaw_ledger_)
+            {   // propagation = total change over Process minus what the events applied
+                yl_yaw_[0] += yl_inc(yl_R0, kf.get_x().rot.toRotationMatrix()) - yl_ev_yaw;
+                yl_bg_[0] += kf.get_x().bg[2] - yl_bg0 - yl_ev_bg;
+                ++yl_n_[0];
+            }
             processing_stage_.store(3, std::memory_order_relaxed);
             if (auxiliary_fusion_enabled)
                 aux_fusion_.warn_timeouts(*this, Measures.lidar_end_time);
@@ -2715,6 +2899,42 @@ private:
             /*** iterated state estimation ***/
             double solve_H_time = 0;
 
+            // --- thesis/sup-visual: monocular visual velocity update ---------------------------
+            // Same placement as in thesis/tight-visual: after IMU propagation and the timed
+            // auxiliary updates, BEFORE the sonar solve. Depth comes from this scan's undistorted
+            // cloud (sonar frame), so the PnP translation is metric. Applied outside the sonar
+            // transaction, so a rejected sonar update does not roll it back.
+            if (visual_fusion_.enabled())
+            {
+                visual_fusion_.set_depth_cloud(feats_undistort, Measures.lidar_end_time);
+                visual_fusion_.push_imu(Measures.imu);
+                visual_fusion_.take_measurement(Measures.lidar_end_time, kf, *this);
+                const V3D raw_gyro =
+                    Measures.imu.empty()
+                        ? V3D::Zero()
+                        : V3D(Measures.imu.back()->angular_velocity.x,
+                              Measures.imu.back()->angular_velocity.y,
+                              Measures.imu.back()->angular_velocity.z);
+                Eigen::VectorXd visual_residual;
+                Eigen::MatrixXd visual_H, visual_R;
+                // Tight build: per-feature reprojection against the cloned pose; otherwise
+                // (and always in the 27-state build) the loose PnP velocity update.
+                const bool visual_ok = visual_fusion_.reprojection_mode()
+                    ? visual_fusion_.build_reprojection_update(kf, visual_residual, visual_H, visual_R)
+                    : visual_fusion_.build_update(kf.get_x(), raw_gyro, visual_residual, visual_H, visual_R);
+                if (visual_ok)
+                {
+                    const M3D yl_Rb = kf.get_x().rot.toRotationMatrix();
+                    const double yl_bgb = kf.get_x().bg[2];
+                    if (reproj_freeze_bg_ && visual_fusion_.reprojection_mode())
+                        aux_fusion_.apply_external_update(visual_residual, visual_H, visual_R, kf, 15, 3);  // bg rows
+                    else
+                        aux_fusion_.apply_external_update(visual_residual, visual_H, visual_R, kf);
+                    if (yaw_ledger_) yl_add(5, yl_Rb, yl_bgb, kf.get_x());
+                }
+                visual_fusion_.clear_measurement();
+            }
+
             const double lidar_update_cov =
                 (whiten_sonar || sonar_adaptive_registration) ? 1.0 : LASER_POINT_COV_XY;
             lidar_update_max_effective_features = 0;
@@ -2758,10 +2978,20 @@ private:
                 }
             }
             lidar_transaction.finish(lidar_update_result);
+#ifdef UWFL_HAS_CLONE_STATE
+            // tight camera update: the pose after this scan's full update becomes the clone the
+            // next image's features are reprojected from (no-op in velocity mode)
+            if (visual_fusion_.enabled()) visual_fusion_.clone_state(kf);
+#endif
             Eigen::Matrix<double, state_ikfom::DOF, 1> sonar_delta;
             kf.get_x().boxminus(sonar_delta, sonar_prior);
             sonar_dx_position_ = sonar_delta.head<3>().norm();
             sonar_dx_rotation_ = sonar_delta.segment<3>(3).norm();
+            if (yaw_ledger_)
+            {
+                yl_add(6, sonar_prior.rot.toRotationMatrix(), sonar_prior.bg[2], kf.get_x());
+                yl_print(Measures.lidar_end_time);
+            }
             if (!lidar_update_result.accepted)
             {
                 sonar_condition_ = lidar_update_result.reason == uwfl2::LidarScanRejectionReason::kRecoveryValidation
@@ -2791,6 +3021,9 @@ private:
                 auto state = sonar_prior;
                 auto covariance = sonar_registration_prior;
                 kf.change_x(state); kf.change_P(covariance);
+#ifdef UWFL_HAS_CLONE_STATE
+                if (visual_fusion_.enabled()) visual_fusion_.clone_state(kf);   // re-clone after the rollback
+#endif
                 update_state_outputs();
                 sonar_condition_ = "unusable_noise_metadata";
                 lidar_update_result.accepted = false;
@@ -4368,6 +4601,11 @@ private:
 
     uwfl2::MappingInputBuffers input_buffers_;
     AuxiliarySensorFusion aux_fusion_;
+    // thesis/sup-visual
+    VisualFusion visual_fusion_;
+    std::string visual_img_topic;
+    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_image_;
+    rclcpp::CallbackGroup::SharedPtr camera_callback_group_;
     struct PendingSonarCloud
     {
         sensor_msgs::msg::PointCloud2::UniquePtr message;
@@ -4391,6 +4629,35 @@ private:
     double last_adaptive_sonar_time_ = -1;
     double last_missing_diagnostic_time_ = -1.0;
     double sonar_dx_position_ = 0.0, sonar_dx_rotation_ = 0.0;
+    // debug.yaw_ledger: 0 propagation, 1 tilt/attitude, 2 DVL, 3 pressure, 4 magnetometer, 5 camera, 6 sonar
+    bool yaw_ledger_ = false;
+    bool reproj_freeze_bg_ = false;
+    double yl_yaw_[7] = {0, 0, 0, 0, 0, 0, 0}, yl_bg_[7] = {0, 0, 0, 0, 0, 0, 0};
+    long yl_n_[7] = {0, 0, 0, 0, 0, 0, 0};
+    double yl_last_print_ = -1.0;
+    static double yl_inc(const M3D &Rb, const M3D &Ra)
+    {
+        const Eigen::AngleAxisd aa(Ra * Rb.transpose());
+        return (aa.angle() * aa.axis()).z();
+    }
+    void yl_add(int k, const M3D &Rb, double bgb, const state_ikfom &xa)
+    {
+        yl_yaw_[k] += yl_inc(Rb, xa.rot.toRotationMatrix());
+        yl_bg_[k] += xa.bg[2] - bgb;
+        ++yl_n_[k];
+    }
+    void yl_print(double t)
+    {
+        if (!yaw_ledger_ || (yl_last_print_ >= 0.0 && t - yl_last_print_ < 10.0)) return;
+        yl_last_print_ = t;
+        const double d = 180.0 / M_PI;
+        RCLCPP_INFO(this->get_logger(),
+            "yaw_ledger t=%.1f deg[n] prop %+.2f[%ld] tilt %+.2f[%ld] dvl %+.2f[%ld] pres %+.2f[%ld] mag %+.2f[%ld] "
+            "cam %+.2f[%ld] sonar %+.2f[%ld] | bg_z change deg/s: prop %+.4f tilt %+.4f dvl %+.4f mag %+.4f cam %+.4f sonar %+.4f",
+            t, yl_yaw_[0] * d, yl_n_[0], yl_yaw_[1] * d, yl_n_[1], yl_yaw_[2] * d, yl_n_[2], yl_yaw_[3] * d, yl_n_[3],
+            yl_yaw_[4] * d, yl_n_[4], yl_yaw_[5] * d, yl_n_[5], yl_yaw_[6] * d, yl_n_[6],
+            yl_bg_[0] * d, yl_bg_[1] * d, yl_bg_[2] * d, yl_bg_[4] * d, yl_bg_[5] * d, yl_bg_[6] * d);
+    }
     int last_sonar_geometry_rank_ = 0;
     std::chrono::steady_clock::time_point sonar_processing_start_ = std::chrono::steady_clock::now();
     rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr sonar_diagnostics_pub_;
@@ -4442,6 +4709,9 @@ private:
     rclcpp::TimerBase::SharedPtr corrected_map_timer_;
     rclcpp::TimerBase::SharedPtr recent_cloud_timer_;
     rclcpp::TimerBase::SharedPtr prediction_timer_;
+    uwfl2::ReplayReorderGate replay_gate_;   // thesis/sup-visual
+    rclcpp::CallbackGroup::SharedPtr replay_flush_callback_group_;
+    rclcpp::TimerBase::SharedPtr replay_flush_timer_;
     rclcpp::CallbackGroup::SharedPtr backend_callback_group_;
     std::unique_ptr<rclcpp::executors::SingleThreadedExecutor>
         backend_executor_;

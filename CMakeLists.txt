@@ -50,6 +50,13 @@ endif()
 add_definitions(-DMP_PROC_NUM=${UWFL2_EFFECTIVE_MP_PROC_NUM})
 message("OpenMP correspondence workers: ${UWFL2_EFFECTIVE_MP_PROC_NUM}")
 
+# thesis/sup-visual: tight camera update needs the cloned pose in the filter state (27 -> 33).
+# OFF (default) = his 27-state filter, unchanged.
+option(UWFL_TIGHT "Add the cloned camera-frame pose to the state (tight visual update)" OFF)
+if(UWFL_TIGHT)
+  add_compile_definitions(UWFL_HAS_CLONE_STATE)
+  message(STATUS "UWFL_TIGHT: 33-state filter with clone (tight visual update available)")
+endif()
 find_package(OpenMP QUIET)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS}   ${OpenMP_C_FLAGS}")
@@ -67,6 +74,8 @@ find_package(std_srvs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(pcl_conversions REQUIRED)
+find_package(cv_bridge REQUIRED)   # thesis/sup-visual
+find_package(OpenCV REQUIRED)      # thesis/sup-visual
 find_package(rosidl_default_generators REQUIRED)
 
 set(dependencies
@@ -81,6 +90,7 @@ set(dependencies
   visualization_msgs
   tf2_ros
   pcl_conversions
+  cv_bridge
 )
 
 # Thirdparty libraries
@@ -187,8 +197,9 @@ target_include_directories(fastlio_mapping PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS}
 )
-target_link_libraries(fastlio_mapping ${PCL_LIBRARIES} Eigen3::Eigen uwfl2_loop_closure)
+target_link_libraries(fastlio_mapping ${PCL_LIBRARIES} Eigen3::Eigen uwfl2_loop_closure ${OpenCV_LIBRARIES})
 
 list(APPEND EOL_LIST "foxy" "galactic" "eloquent" "dashing" "crystal")
 

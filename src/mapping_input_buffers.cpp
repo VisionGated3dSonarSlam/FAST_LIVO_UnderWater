@@ -121,6 +121,9 @@ void MappingInputBuffers::NoteSonarReceipt(
 
 bool MappingInputBuffers::ImuTransportDraining(Clock::time_point now) const
 {
+    const int mode = drain_mode.load(std::memory_order_relaxed);
+    if (mode == 1) return false;
+    if (mode == 2) return true;
     return last_imu_receipt != Clock::time_point{} &&
            now - last_imu_receipt >= kTransportDrainGrace;
 }

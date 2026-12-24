@@ -176,13 +176,23 @@ void AuxiliarySensorFusion::create_subscriptions(
 {
     auto qos = rclcpp::QoS(rclcpp::KeepLast(200000));
     qos.best_effort();
+    // thesis/sup-visual: deterministic replay (ingress hook set) subscribes reliable, so no DVL / pressure / mag
+    // sample is lost under load (the player then has to publish them reliable too: run_sup_on_bag.sh --deterministic).
+    if (ingress_hook_)
+        qos.reliable();
 
     if (dvl_enable_)
     {
         rclcpp::SubscriptionOptions options;
         options.callback_group = dvl_callback_group;
         sub_dvl_ = node.create_subscription<DvlMsg>(
-            dvl_topic_, qos, std::bind(&AuxiliarySensorFusion::dvl_callback, this, std::placeholders::_1),
+            dvl_topic_, qos, [this](DvlMsg::ConstSharedPtr msg) {
+                if (ingress_hook_)
+                    ingress_hook_(get_time_sec(msg->header.stamp), 1,
+                                  [this, msg]() { dvl_callback(msg); });
+                else
+                    dvl_callback(msg);
+            },
             options);
     }
     if (pressure_enable_)
@@ -190,7 +200,13 @@ void AuxiliarySensorFusion::create_subscriptions(
         rclcpp::SubscriptionOptions options;
         options.callback_group = pressure_callback_group;
         sub_pressure_ = node.create_subscription<PressureMsg>(
-            pressure_topic_, qos, std::bind(&AuxiliarySensorFusion::pressure_callback, this, std::placeholders::_1),
+            pressure_topic_, qos, [this](PressureMsg::ConstSharedPtr msg) {
+                if (ingress_hook_)
+                    ingress_hook_(get_time_sec(msg->header.stamp), 2,
+                                  [this, msg]() { pressure_callback(msg); });
+                else
+                    pressure_callback(msg);
+            },
             options);
     }
     for (size_t i = 0; i < 2; ++i)
@@ -200,7 +216,13 @@ void AuxiliarySensorFusion::create_subscriptions(
         rclcpp::SubscriptionOptions options;
         options.callback_group = mag_callback_group;
         sensor.sub_mag_ = node.create_subscription<MagMsg>(
-            sensor.mag_topic_, qos, [this, i](MagMsg::ConstSharedPtr msg) { mag_callback(i, msg); }, options);
+            sensor.mag_topic_, qos, [this, i](MagMsg::ConstSharedPtr msg) {
+                if (ingress_hook_)
+                    ingress_hook_(get_time_sec(msg->header.stamp), 3 + static_cast<int>(i),
+                                  [this, i, msg]() { mag_callback(i, msg); });
+                else
+                    mag_callback(i, msg);
+            }, options);
     }
 }
 
@@ -790,7 +812,7 @@ typename AuxiliarySensorFusion::Ekf::cov AuxiliarySensorFusion::transport_covari
 bool AuxiliarySensorFusion::apply_linear_update(const Eigen::VectorXd &residual,
                          const Eigen::MatrixXd &H,
                          const Eigen::MatrixXd &R,
-                         Ekf &kf)
+                         Ekf &kf, int freeze_begin, int freeze_len)
 {
     if (residual.size() == 0 || H.rows() != residual.size() || H.cols() != state_ikfom::DOF ||
         R.rows() != residual.size() || R.cols() != residual.size() || !finite_vector(residual) ||
@@ -809,6 +831,8 @@ bool AuxiliarySensorFusion::apply_linear_update(const Eigen::VectorXd &residual,
 
     const Eigen::MatrixXd I_meas = Eigen::MatrixXd::Identity(residual.size(), residual.size());
     Eigen::MatrixXd K = P * H.transpose() * ldlt.solve(I_meas);
+    if (freeze_begin >= 0 && freeze_len > 0 && freeze_begin + freeze_len <= K.rows())
+        K.middleRows(freeze_begin, freeze_len).setZero();
     const Eigen::VectorXd dx_dyn = K * residual;
     if (!finite_vector(dx_dyn))
     {

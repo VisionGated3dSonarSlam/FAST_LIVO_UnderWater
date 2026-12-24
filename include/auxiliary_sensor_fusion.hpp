@@ -69,6 +69,23 @@ public:
 
     void load_parameters(rclcpp::Node &node);
 
+    // thesis/sup-visual: camera (visual velocity) update, applied through the same linear update
+    // as the DVL / pressure corrections.
+    bool apply_external_update(const Eigen::VectorXd &residual,
+                               const Eigen::MatrixXd &H,
+                               const Eigen::MatrixXd &R,
+                               Ekf &kf, int freeze_begin = -1, int freeze_len = 0)
+    {
+        return apply_linear_update(residual, H, R, kf, freeze_begin, freeze_len);
+    }
+
+    // thesis/sup-visual deterministic replay: when set, every DVL / pressure /
+    // magnetometer message is handed to this hook (stamp, rank, deliver)
+    // instead of being buffered straight away. Rank: 1 DVL, 2 pressure,
+    // 3/4 magnetometer 1/2. Must be set before create_subscriptions.
+    using IngressHook = std::function<void(double, int, std::function<void()>)>;
+    void set_ingress_hook(IngressHook hook) { ingress_hook_ = std::move(hook); }
+
     void create_subscriptions(
         rclcpp::Node &node,
         const rclcpp::CallbackGroup::SharedPtr &dvl_callback_group,
@@ -226,16 +243,19 @@ private:
                                      const Eigen::MatrixXd &R,
                                      Ekf &kf);
 
+    // freeze_begin/freeze_len (thesis/sup-visual, default none): error-state rows whose gain is
+    // forced to zero, so this update cannot change them (Joseph form keeps P consistent).
     bool apply_linear_update(const Eigen::VectorXd &residual,
                              const Eigen::MatrixXd &H,
                              const Eigen::MatrixXd &R,
-                             Ekf &kf);
+                             Ekf &kf, int freeze_begin = -1, int freeze_len = 0);
 
     std::vector<DvlMsg::ConstSharedPtr> take_dvl_measurements(double begin_time, double end_time);
 
     std::vector<PressureMsg::ConstSharedPtr> take_pressure_measurements(double begin_time, double end_time);
 
     void dvl_callback(const DvlMsg::ConstSharedPtr msg);
+    IngressHook ingress_hook_;
 
     void pressure_callback(const PressureMsg::ConstSharedPtr msg);
 
