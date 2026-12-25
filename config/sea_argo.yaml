@@ -203,6 +203,13 @@
             gate_max_gyro_deg: 0.75
             gate_min_dt: 0.0           # s; reject image pairs stamped closer than this (laggy camera), 0 = off
             update_mode: "velocity"     # velocity (loose, default) | reprojection (tight, branch thesis/tight-visual)
+            # VIO through sonar dropouts (branch thesis/vio-dropout). false = old behaviour (nothing published in a gap)
+            dropout_vio_enable: false
+            dropout_vio_after: 1.0          # s without a scan before IMU/aux/camera packets start
+            dropout_vio_lag_margin: 0.5     # s of newest IMU held back so a late scan is not dropped
+            dropout_vio_packet: 0.1         # s per dropout packet (keep < max_image_dt)
+            dropout_vio_keep_scans: 3       # recent scans kept in world frame as camera depth
+            dropout_vio_max_depth_age: 30.0 # s
             reproj_sigma_px: 1.0        # tight: pixel noise per feature (tracking image px)
             reproj_depth_sigma: 0.03    # tight: sonar depth noise of the previous-frame point [m]
             reproj_chi2: 5.991          # tight: per-feature chi-square gate (2 dof, 95 %)
