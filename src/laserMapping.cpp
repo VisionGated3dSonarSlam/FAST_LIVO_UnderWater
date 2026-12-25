@@ -129,6 +129,19 @@ V3D accel_attitude_reference_up = V3D::UnitZ();
 double accel_attitude_norm_gate = 2.0;
 double filter_size_surf_min = 0, filter_size_map_min = 0;
 double cube_len = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
+double sonar_time_offset = 0.0;  // thesis: added to sonar header stamps
+// thesis/sup-visual: camera through sonar dropouts (visual.dropout_vio_*), ported from thesis/vio-dropout.
+// Default OFF = unchanged: in a sonar gap the IMU-only packets carry only IMU/aux updates. ON: once the gap
+// is dropout_vio_after s old, each IMU-only packet also runs the camera update, with depth from the last
+// accepted scans kept in the world frame and re-expressed in the current sonar frame.
+bool dropout_vio_enable = false;
+double dropout_vio_after = 1.0;          // s without a scan before the camera runs in IMU-only packets
+int dropout_vio_keep_scans = 3;          // accepted scans kept (world frame) as camera depth
+double dropout_vio_max_depth_age = 30.0; // s; older kept scans are not used
+double dropout_vio_period = -1.0;        // s between camera updates in a gap; <= 0 = 1 / sonar.frequency (same cadence as with sonar)
+double dropout_last_camera_time = -1e18;
+std::deque<std::pair<double, PointCloudXYZI::Ptr>> dropout_depth_world;
+std::size_t dropout_packets = 0, dropout_visual_applied = 0;
 double lidar_timeout = 0.25, sonar_frequency_hz = 4.0,
        imu_rate_hz = 100.0;
 constexpr double odometry_publish_rate_hz = 100.0;
@@ -899,6 +912,9 @@ public:
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
                 lid_topic, lidar_qos,
                 [this](sensor_msgs::msg::PointCloud2::UniquePtr message) {
+                    if (sonar_time_offset != 0.0)  // thesis: per-dive sonar stamp fix (SVIn+)
+                        message->header.stamp = get_ros_time(
+                            get_time_sec(message->header.stamp) + sonar_time_offset);
                     if (!replay_gate_.enabled())
                     {
                         enqueue_sonar(std::move(message));
@@ -1510,6 +1526,7 @@ private:
         this->declare_parameter<double>("publish.recent_cloud_publish_rate", 5.0);
         this->declare_parameter<string>("sonar.topic", "/points_raw");
         this->declare_parameter<double>("sonar.frequency", 4.0);
+        this->declare_parameter<double>("sonar.time_offset", 0.0);
         this->declare_parameter<vector<double>>("sonar.translation", {0.0, 0.0, 0.0});
         this->declare_parameter<vector<double>>("sonar.rotation", {0.0, 0.0, 0.0});
         this->declare_parameter<float>("sonar.max_range", 300.0F);
@@ -1547,6 +1564,11 @@ private:
         // thesis/sup-visual: camera module ported from thesis/tight-visual. visual.enabled false (default)
         // = no camera subscription, no camera update: the supervisor's behaviour unchanged.
         this->declare_parameter<bool>("visual.enabled", false);
+        this->declare_parameter<bool>("visual.dropout_vio_enable", false);
+        this->declare_parameter<double>("visual.dropout_vio_after", 1.0);
+        this->declare_parameter<int>("visual.dropout_vio_keep_scans", 3);
+        this->declare_parameter<double>("visual.dropout_vio_max_depth_age", 30.0);
+        this->declare_parameter<double>("visual.dropout_vio_period", -1.0);
         // thesis/sup-visual: deterministic replay (default off = unchanged behaviour).
         this->declare_parameter<bool>("replay.deterministic", false);
         // thesis/sup-visual diagnostic (default off = unchanged): log the cumulative world-z rotation
@@ -1604,6 +1626,7 @@ private:
                                        recent_cloud_publish_rate_hz_, 5.0);
         this->get_parameter_or<string>("sonar.topic", lid_topic, "/points_raw");
         this->get_parameter_or<double>("sonar.frequency", sonar_frequency_hz, 4.0);
+        this->get_parameter_or<double>("sonar.time_offset", sonar_time_offset, 0.0);
         this->get_parameter_or<vector<double>>("sonar.translation", extrinT,
                                                {0.0, 0.0, 0.0});
         this->get_parameter_or<vector<double>>("sonar.rotation", extrinR,
@@ -1734,6 +1757,17 @@ private:
         }
         aux_fusion_.load_parameters(*this);
         visual_fusion_.load_parameters(*this);   // thesis/sup-visual
+        this->get_parameter_or<bool>("visual.dropout_vio_enable", dropout_vio_enable, false);
+        this->get_parameter_or<double>("visual.dropout_vio_after", dropout_vio_after, 1.0);
+        this->get_parameter_or<int>("visual.dropout_vio_keep_scans", dropout_vio_keep_scans, 3);
+        this->get_parameter_or<double>("visual.dropout_vio_max_depth_age", dropout_vio_max_depth_age, 30.0);
+        this->get_parameter_or<double>("visual.dropout_vio_period", dropout_vio_period, -1.0);
+        if (dropout_vio_period <= 0.0) dropout_vio_period = 1.0 / std::max(0.1, sonar_frequency_hz);
+        if (dropout_vio_enable)
+            RCLCPP_INFO(this->get_logger(), "dropout_vio ON: camera update every %.3f s in IMU-only packets after %.2f s "
+                        "without sonar, depth from %d kept scans (max age %.0f s)%s", dropout_vio_period, dropout_vio_after,
+                        dropout_vio_keep_scans, dropout_vio_max_depth_age,
+                        visual_fusion_.enabled() ? "" : " -- but visual.enabled is false, so it does nothing");
         {
             bool deterministic = false;
             double horizon = 2.0, flush_after = 2.0;
@@ -2767,6 +2801,17 @@ private:
                                              "No LiDAR scan for %.2f s (timeout %.2f s). Running IMU-only odometry.",
                                              lidar_gap, lidar_timeout);
                     }
+                    if (dropout_vio_enable && lidar_gap >= dropout_vio_after &&
+                        Measures.lidar_end_time - dropout_last_camera_time >= dropout_vio_period - 1e-6)
+                    {
+                        ++dropout_packets;
+                        dropout_last_camera_time = Measures.lidar_end_time;
+                        if (dropout_visual_step()) ++dropout_visual_applied;
+                        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                             "dropout_vio: no sonar scan for %.2f s; %zu dropout packets, %zu with a "
+                                             "camera update (depth from %zu kept scans)", lidar_gap, dropout_packets,
+                                             dropout_visual_applied, dropout_depth_world.size());
+                    }
                 }
                 processing_stage_.store(5, std::memory_order_relaxed);
                 publish_estimator_outputs();
@@ -3032,6 +3077,7 @@ private:
                 return;
             }
 
+            if (dropout_vio_enable) dropout_remember_scan(feats_undistort, Measures.lidar_end_time);
             /******* Publish odometry *******/
             // Count-based acceptance does not establish full six-DOF observability.
             sonar_condition_ = "accepted_geometry_rank_unassessed";
@@ -3077,6 +3123,80 @@ private:
             pointBodyToWorld(&feats_undistort->points[i], &points->points[i]);
         provisional_scans_.push_back({points, kf.get_x(), kf.get_P()});
         if (provisional_scans_.size() > 20) provisional_scans_.pop_front();
+    }
+
+    // --- thesis/sup-visual: camera through sonar dropouts (visual.dropout_vio_*) ---
+    void dropout_remember_scan(const PointCloudXYZI::Ptr &cloud_sonar, double stamp)
+    {
+        if (!cloud_sonar || cloud_sonar->empty()) return;
+        const auto s = kf.get_x();
+        PointCloudXYZI::Ptr world(new PointCloudXYZI());
+        world->resize(cloud_sonar->size());
+        for (std::size_t i = 0; i < cloud_sonar->size(); ++i)
+        {
+            const auto &pi = cloud_sonar->points[i];
+            const V3D pw = s.rot * (s.offset_R_L_I * V3D(pi.x, pi.y, pi.z) + s.offset_T_L_I) + s.pos;
+            world->points[i] = pi;
+            world->points[i].x = pw.x(); world->points[i].y = pw.y(); world->points[i].z = pw.z();
+        }
+        dropout_depth_world.emplace_back(stamp, world);
+        while (static_cast<int>(dropout_depth_world.size()) > std::max(1, dropout_vio_keep_scans))
+            dropout_depth_world.pop_front();
+    }
+
+    /// Kept scans re-expressed in the CURRENT sonar frame (what VisualFusion::set_depth_cloud expects).
+    PointCloudXYZI::Ptr dropout_depth_cloud(double now)
+    {
+        const auto s = kf.get_x();
+        const M3D R_wb = s.rot.toRotationMatrix();
+        const M3D R_LI = s.offset_R_L_I.toRotationMatrix();
+        const V3D T_LI = s.offset_T_L_I;
+        PointCloudXYZI::Ptr out(new PointCloudXYZI());
+        for (const auto &entry : dropout_depth_world)
+        {
+            if (now - entry.first > dropout_vio_max_depth_age) continue;
+            for (const auto &pw : entry.second->points)
+            {
+                const V3D p_l = R_LI.transpose() * (R_wb.transpose() * (V3D(pw.x, pw.y, pw.z) - s.pos) - T_LI);
+                PointType q = pw;
+                q.x = p_l.x(); q.y = p_l.y(); q.z = p_l.z();
+                out->push_back(q);
+            }
+        }
+        return out;
+    }
+
+    /// One camera update in an IMU-only packet of a sonar gap: the scan path's measurement/update sequence
+    /// (same gate, same update, same gyro-bias freeze, same clone), with depth from the kept scans.
+    bool dropout_visual_step()
+    {
+        if (!visual_fusion_.enabled() || dropout_depth_world.empty()) return false;
+        const PointCloudXYZI::Ptr depth = dropout_depth_cloud(Measures.lidar_end_time);
+        if (!depth || depth->empty()) return false;
+        visual_fusion_.set_depth_cloud(depth, Measures.lidar_end_time);
+        visual_fusion_.push_imu(Measures.imu);
+        visual_fusion_.take_measurement(Measures.lidar_end_time, kf, *this);
+        const V3D raw_gyro = Measures.imu.empty() ? V3D::Zero()
+            : V3D(Measures.imu.back()->angular_velocity.x, Measures.imu.back()->angular_velocity.y,
+                  Measures.imu.back()->angular_velocity.z);
+        Eigen::VectorXd visual_residual;
+        Eigen::MatrixXd visual_H, visual_R;
+        const bool visual_ok = visual_fusion_.reprojection_mode()
+            ? visual_fusion_.build_reprojection_update(kf, visual_residual, visual_H, visual_R)
+            : visual_fusion_.build_update(kf.get_x(), raw_gyro, visual_residual, visual_H, visual_R);
+        if (visual_ok)
+        {
+            if (reproj_freeze_bg_ && visual_fusion_.reprojection_mode())
+                aux_fusion_.apply_external_update(visual_residual, visual_H, visual_R, kf, 15, 3);  // bg rows
+            else
+                aux_fusion_.apply_external_update(visual_residual, visual_H, visual_R, kf);
+        }
+        visual_fusion_.clear_measurement();
+#ifdef UWFL_HAS_CLONE_STATE
+        visual_fusion_.clone_state(kf);
+#endif
+        update_state_outputs();
+        return visual_ok;
     }
 
     void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr req, std_srvs::srv::Trigger::Response::SharedPtr res)
