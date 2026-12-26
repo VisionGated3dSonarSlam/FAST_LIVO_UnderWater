@@ -2809,8 +2809,14 @@ private:
                         if (dropout_visual_step()) ++dropout_visual_applied;
                         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                                              "dropout_vio: no sonar scan for %.2f s; %zu dropout packets, %zu with a "
-                                             "camera update (depth from %zu kept scans)", lidar_gap, dropout_packets,
-                                             dropout_visual_applied, dropout_depth_world.size());
+                                             "camera update (depth from %zu kept scans)%s", lidar_gap, dropout_packets,
+                                             dropout_visual_applied, dropout_depth_world.size(),
+                                             visual_fusion_.gap_propagating()
+                                                 ? (" [propagate: " + std::to_string(visual_fusion_.diagnostics().gap_landmarks) + " points carried, " +
+                                                    std::to_string(visual_fusion_.diagnostics().gap_candidates) + " candidates, " +
+                                                    std::to_string(visual_fusion_.diagnostics().gap_triangulated) + " triangulated, seeded " +
+                                                    std::to_string(visual_fusion_.diagnostics().gap_seeded) + "x]").c_str()
+                                                 : "");
                     }
                 }
                 processing_stage_.store(5, std::memory_order_relaxed);
@@ -2952,6 +2958,7 @@ private:
             if (visual_fusion_.enabled())
             {
                 visual_fusion_.set_depth_cloud(feats_undistort, Measures.lidar_end_time);
+                visual_fusion_.set_gap_active(false);   // a real scan: not in a sonar gap (no-op unless gap_depth=propagate was used)
                 visual_fusion_.push_imu(Measures.imu);
                 visual_fusion_.take_measurement(Measures.lidar_end_time, kf, *this);
                 const V3D raw_gyro =
@@ -3174,6 +3181,7 @@ private:
         const PointCloudXYZI::Ptr depth = dropout_depth_cloud(Measures.lidar_end_time);
         if (!depth || depth->empty()) return false;
         visual_fusion_.set_depth_cloud(depth, Measures.lidar_end_time);
+        visual_fusion_.set_gap_active(true);
         visual_fusion_.push_imu(Measures.imu);
         visual_fusion_.take_measurement(Measures.lidar_end_time, kf, *this);
         const V3D raw_gyro = Measures.imu.empty() ? V3D::Zero()

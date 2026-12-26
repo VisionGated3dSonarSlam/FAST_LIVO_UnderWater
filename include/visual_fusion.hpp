@@ -182,6 +182,28 @@ public:
         // 74.5% good / 2.3% bad at 0 vs 61.3% / 3.2% at 8). The FB check removes flat seeds.
         double sonar_seed_min_gradient = 0.0;
         int sonar_seed_max = 1500;
+        // thesis 2026-12-26: depth for the camera during SONAR DROPOUTS (only matters with laserMapping's
+        // visual.dropout_vio_enable). "scans" (default, old behaviour): every gap frame takes its depth from
+        // the kept sonar scans re-expressed with the CURRENT filter pose, so pose error feeds back into depth.
+        // "propagate": the kept scans seed 3D points once, at the start of the gap; from then on the points
+        // are carried frame to frame by the camera's own PnP motion (X_curr = R X_prev + t) and new corners
+        // get depth by two-view triangulation along the camera's chained motion. Depth no longer depends on
+        // the filter pose; scale comes from the sonar at the gap start.
+        std::string gap_depth = "scans";
+        double gap_tri_min_parallax_deg = 2.0; // triangulate a candidate once its rays differ by this much
+        double gap_tri_max_reproj_px = 1.0;    // ... and it reprojects within this in both views (scaled image)
+        double gap_tri_min_depth = 0.2;        // m, accepted triangulated depth range
+        double gap_tri_max_depth = 15.0;
+        int gap_min_landmarks = 300;           // detect new candidates while fewer landmarks than this
+        int gap_max_candidates = 400;          // candidates tracked at once
+        int gap_max_candidate_frames = 40;     // drop a candidate not triangulated within this many frames
+        // false (default, old behaviour): carried points are advanced with every PnP motion, even one the
+        // quality gate then rejects. true: advance only with motions the gate accepts; any rejection drops
+        // the carried points and the next frame re-seeds from the kept scans.
+        bool gap_require_gate = false;
+        // 0 (default, old behaviour): use carried points whenever there are any. N > 0: with fewer than N
+        // carried points, seed from the kept scans instead (e.g. in a turn, where points leave the view).
+        int gap_fallback_landmarks = 0;
         // Quality-gate check: reject when the PnP rotation disagrees with the integrated gyro
         // by more than this (degrees). 0 disables. Strongest bad-measurement predictor on the
         // bench (Spearman 0.73-0.97 vs ~0.5 for reprojection); at 0.3 it cost ~1% of good
@@ -238,6 +260,11 @@ public:
         // only what actually reached the filter -- the two used to share one counter, so
         // every log line reported gate-rejected measurements as "applied".
         std::uint64_t measurements_produced = 0;
+        // gap_depth=propagate
+        std::uint64_t gap_seeded = 0;          ///< times the landmarks were (re)seeded from the kept scans
+        std::uint64_t gap_triangulated = 0;    ///< landmarks created by triangulation
+        int gap_landmarks = 0;                 ///< landmarks carried into the next frame
+        int gap_candidates = 0;
 
         int last_tracked_features = 0;
         int last_depth_features = 0;
@@ -272,6 +299,14 @@ public:
     void set_max_pending_images(std::size_t n) { max_pending_images_ = n; }
     const Params &params() const { return params_; }
     const Diagnostics &diagnostics() const { return diagnostics_; }
+    /// laserMapping: true while the camera runs inside a sonar dropout, false on every real scan.
+    /// Leaving the gap drops the propagated points (the next gap seeds afresh from the kept scans).
+    void set_gap_active(bool active)
+    {
+        if (!active) { gap_landmarks_.clear(); gap_cands_.clear(); }
+        gap_active_ = active;
+    }
+    bool gap_propagating() const { return gap_active_ && params_.gap_depth == "propagate"; }
 
     /// Buffer an incoming image. Cheap: decoding and tracking happen in process().
     void push_image(const sensor_msgs::msg::Image &msg);
@@ -369,6 +404,17 @@ private:
                          int &inliers);
 
     void compute_image_quality(const cv::Mat &gray);
+
+    // gap_depth=propagate state. A landmark is a 3D point in the PREVIOUS camera frame with its pixel in
+    // the previous (scaled) image; a candidate is a corner first seen at frame f, with the point transform
+    // from frame f to the previous frame (X_prev = R X_f + t) chained from the PnP motions since.
+    struct GapLandmark { cv::Point2f px; Eigen::Vector3d X; };
+    struct GapCandidate { cv::Point2f px_first; cv::Point2f px; M3D R = M3D::Identity(); V3D t = V3D::Zero(); int frames = 0; };
+    bool gap_active_ = false;
+    std::vector<GapLandmark> gap_landmarks_;
+    std::vector<GapCandidate> gap_cands_;
+    /// After a solved PnP in a gap: carry the inliers, track + triangulate candidates, detect new ones.
+    void gap_advance(const cv::Mat &previous_gray, const cv::Mat &current_gray, const M3D &R_pt, const V3D &t_pt);
 
     Params params_;
     Diagnostics diagnostics_;
@@ -551,6 +597,16 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
     declared("visual.sonar_seed_spacing_px", params_.sonar_seed_spacing_px);
     declared("visual.sonar_seed_min_gradient", params_.sonar_seed_min_gradient);
     declared("visual.sonar_seed_max", params_.sonar_seed_max);
+    declared("visual.gap_depth", params_.gap_depth);
+    declared("visual.gap_tri_min_parallax_deg", params_.gap_tri_min_parallax_deg);
+    declared("visual.gap_tri_max_reproj_px", params_.gap_tri_max_reproj_px);
+    declared("visual.gap_tri_min_depth", params_.gap_tri_min_depth);
+    declared("visual.gap_tri_max_depth", params_.gap_tri_max_depth);
+    declared("visual.gap_min_landmarks", params_.gap_min_landmarks);
+    declared("visual.gap_max_candidates", params_.gap_max_candidates);
+    declared("visual.gap_max_candidate_frames", params_.gap_max_candidate_frames);
+    declared("visual.gap_require_gate", params_.gap_require_gate);
+    declared("visual.gap_fallback_landmarks", params_.gap_fallback_landmarks);
     declared("visual.gate_max_gyro_deg", params_.gate_max_gyro_deg);
     declared("visual.gate_min_dt", params_.gate_min_dt);
     declared("visual.distortion", params_.distortion);
@@ -616,6 +672,19 @@ inline void VisualFusion::load_parameters(rclcpp::Node &node)
         params_.enhance = "none";
         enhance_mode_ = visual_frontend::Enhance::None;
     }
+    if (params_.gap_depth != "scans" && params_.gap_depth != "propagate")
+    {
+        RCLCPP_WARN(node.get_logger(), "visual.gap_depth '%s' unknown, using 'scans'", params_.gap_depth.c_str());
+        params_.gap_depth = "scans";
+    }
+    if (params_.enabled && params_.gap_depth == "propagate")
+        RCLCPP_INFO(node.get_logger(), "VisualFusion gap_depth=propagate: in sonar gaps, points carried by the camera's own "
+                    "motion + triangulation (parallax %.1f deg, reproj %.1f px, depth %.1f-%.1f m, min landmarks %d)",
+                    params_.gap_tri_min_parallax_deg, params_.gap_tri_max_reproj_px, params_.gap_tri_min_depth,
+                    params_.gap_tri_max_depth, params_.gap_min_landmarks);
+    if (params_.enabled && params_.gap_depth == "propagate")
+        RCLCPP_INFO(node.get_logger(), "VisualFusion gap_depth=propagate: require gate %s, fall back to kept scans below %d points",
+                    params_.gap_require_gate ? "ON" : "off", params_.gap_fallback_landmarks);
     if (params_.depth_scan != "current" && params_.depth_scan != "previous")
     {
         RCLCPP_WARN(node.get_logger(), "visual.depth_scan '%s' unknown, using 'current'",
@@ -1169,7 +1238,33 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
         use_previous_depth ? previous.projection : current_projection;
 
     feature_stamp_ = stamp;
-    const TrackResult tracks = track(previous.gray, gray, depth_projection);
+    const bool gap_prop = gap_propagating();
+    if (!gap_prop) { gap_landmarks_.clear(); gap_cands_.clear(); }
+    TrackResult tracks;
+    if (gap_prop && !gap_landmarks_.empty() &&
+        static_cast<int>(gap_landmarks_.size()) >= params_.gap_fallback_landmarks)
+    {
+        // Carried points: their 3D position in the previous camera frame is known from the camera's own
+        // motion, not from the kept scans re-expressed with the filter pose.
+        std::vector<cv::Point2f> prev_px, curr_px;
+        prev_px.reserve(gap_landmarks_.size());
+        for (const auto &l : gap_landmarks_) prev_px.push_back(l.px);
+        const std::vector<uchar> ok = visual_frontend::track_klt(previous.gray, gray, prev_px, curr_px, params_.klt_window,
+                                                                 params_.klt_pyramid_levels, params_.max_fb_error_px);
+        for (std::size_t i = 0; i < prev_px.size(); ++i)
+        {
+            if (!ok[i]) continue;
+            tracks.previous.push_back(prev_px[i]);
+            tracks.current.push_back(curr_px[i]);
+            const auto &X = gap_landmarks_[i].X;
+            tracks.previous_xyz.emplace_back(static_cast<float>(X.x()), static_cast<float>(X.y()), static_cast<float>(X.z()));
+        }
+    }
+    else
+    {
+        tracks = track(previous.gray, gray, depth_projection);
+        if (gap_prop) diagnostics_.gap_seeded++;
+    }
     diagnostics_.last_tracked_features = static_cast<int>(tracks.previous.size());
 
     previous_frame_.stamp = stamp;
@@ -1179,6 +1274,7 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
     if (static_cast<int>(tracks.previous.size()) < params_.min_tracked_features)
     {
         diagnostics_.rejected_few_features++;
+        if (gap_prop) { gap_landmarks_.clear(); gap_cands_.clear(); }   // re-seed from the kept scans next frame
         return false;
     }
 
@@ -1186,6 +1282,7 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
     int inliers = 0;
     if (!estimate_motion(tracks, depth_projection, T_prev_curr, inliers))
     {
+        if (gap_prop) { gap_landmarks_.clear(); gap_cands_.clear(); }
         return false;
     }
     diagnostics_.last_inliers = inliers;
@@ -1212,6 +1309,24 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
 
     const V3D translation_cam = T_prev_curr.translation();
     diagnostics_.last_translation_norm = translation_cam.norm();
+
+    const bool gap_defer = gap_prop && params_.gap_require_gate;   // advance after the gate instead
+    if (gap_prop && !gap_defer && translation_cam.norm() <= params_.max_translation_per_frame_m)
+    {
+        // point transform X_curr = R X_prev + t, with t = -R d (see estimate_motion)
+        const M3D R_pt = T_prev_curr.linear();
+        gap_advance(previous.gray, gray, R_pt, -R_pt * translation_cam);
+    }
+    else if (gap_prop)
+    {
+        gap_landmarks_.clear(); gap_cands_.clear();
+    }
+    // gap_require_gate: from here on, any reject drops the carried points; acceptance advances them.
+    struct GapGuard
+    {
+        VisualFusion *self; bool active; bool accepted = false;
+        ~GapGuard() { if (active && !accepted) { self->gap_landmarks_.clear(); self->gap_cands_.clear(); } }
+    } gap_guard{this, gap_defer};
 
     if (translation_cam.norm() > params_.max_translation_per_frame_m)
     {
@@ -1279,6 +1394,12 @@ inline bool VisualFusion::take_measurement(double scan_end_time, const Ekf &kf, 
         }
     }
     has_measurement_ = true;
+    if (gap_defer)
+    {
+        const M3D R_pt = T_prev_curr.linear();
+        gap_advance(previous.gray, gray, R_pt, -R_pt * translation_cam);
+        gap_guard.accepted = true;
+    }
 
     RCLCPP_DEBUG(node.get_logger(),
                  "visual measurement: %d tracked, %d with depth, %d inliers, |v|=%.3f m/s",
@@ -1515,5 +1636,91 @@ inline void VisualFusion::clone_state(Ekf &) {}
 inline bool VisualFusion::build_reprojection_update(const Ekf &, Eigen::VectorXd &, Eigen::MatrixXd &,
                                                     Eigen::MatrixXd &) { return false; }
 #endif
+
+
+inline void VisualFusion::gap_advance(const cv::Mat &previous_gray, const cv::Mat &current_gray, const M3D &R_pt, const V3D &t_pt)
+{
+    const visual_frontend::Intrinsics k = scaled_intrinsics();
+    auto bearing = [&](const cv::Point2f &u) { return V3D((u.x - k.cx) / k.fx, (u.y - k.cy) / k.fy, 1.0); };
+    auto project = [&](const V3D &X) { return cv::Point2f(static_cast<float>(k.fx * X.x() / X.z() + k.cx),
+                                                          static_cast<float>(k.fy * X.y() / X.z() + k.cy)); };
+    auto inside = [&](const cv::Point2f &u) { return u.x >= 0 && u.y >= 0 && u.x < k.width && u.y < k.height; };
+
+    // 1. carry the PnP inliers into the current frame (meas_X_: previous-frame point, meas_u_: current pixel)
+    std::vector<GapLandmark> next;
+    next.reserve(meas_X_.size());
+    for (std::size_t i = 0; i < meas_X_.size(); ++i)
+    {
+        const V3D X = R_pt * meas_X_[i] + t_pt;
+        if (X.z() < params_.gap_tri_min_depth || X.z() > params_.gap_tri_max_depth) continue;
+        const cv::Point2f u(static_cast<float>(meas_u_[i].x()), static_cast<float>(meas_u_[i].y()));
+        if (inside(u)) next.push_back({u, X});
+    }
+
+    // 2. track candidates, chain their transform, triangulate those with enough parallax
+    std::vector<GapCandidate> keep;
+    if (!gap_cands_.empty())
+    {
+        std::vector<cv::Point2f> prev_px, curr_px;
+        for (const auto &c : gap_cands_) prev_px.push_back(c.px);
+        const std::vector<uchar> ok = visual_frontend::track_klt(previous_gray, current_gray, prev_px, curr_px, params_.klt_window,
+                                                                 params_.klt_pyramid_levels, params_.max_fb_error_px);
+        const double cos_min = std::cos(params_.gap_tri_min_parallax_deg * M_PI / 180.0);
+        for (std::size_t i = 0; i < gap_cands_.size(); ++i)
+        {
+            if (!ok[i] || !inside(curr_px[i])) continue;
+            GapCandidate c = gap_cands_[i];
+            c.px = curr_px[i];
+            c.R = R_pt * c.R;                 // X_curr = R_pt (R X_f + t) + t_pt
+            c.t = R_pt * c.t + t_pt;
+            c.frames++;
+            const V3D b1 = bearing(c.px_first).normalized();
+            const V3D b2f = (c.R.transpose() * bearing(c.px)).normalized();   // current ray in frame f
+            if (b1.dot(b2f) > cos_min)
+            {
+                if (c.frames < params_.gap_max_candidate_frames) keep.push_back(c);
+                continue;
+            }
+            // linear triangulation in frame f: X = s1 b1 = c2 + s2 b2f, camera-2 centre c2 = -R^T t
+            const V3D c2 = -c.R.transpose() * c.t;
+            const V3D bb1 = bearing(c.px_first), bb2 = c.R.transpose() * bearing(c.px);
+            Eigen::Matrix<double, 3, 2> A;
+            A.col(0) = bb1; A.col(1) = -bb2;
+            const Eigen::Vector2d s = A.colPivHouseholderQr().solve(c2);
+            const V3D Xf = 0.5 * (s(0) * bb1 + (c2 + s(1) * bb2));
+            const V3D Xc = c.R * Xf + c.t;
+            if (Xf.z() < params_.gap_tri_min_depth || Xc.z() < params_.gap_tri_min_depth ||
+                Xf.z() > params_.gap_tri_max_depth || Xc.z() > params_.gap_tri_max_depth)
+                continue;
+            const double e1 = cv::norm(project(Xf) - c.px_first), e2 = cv::norm(project(Xc) - c.px);
+            if (e1 > params_.gap_tri_max_reproj_px || e2 > params_.gap_tri_max_reproj_px) continue;
+            next.push_back({c.px, Xc});
+            diagnostics_.gap_triangulated++;
+        }
+    }
+
+    // 3. new candidates where there is no landmark or candidate yet
+    if (static_cast<int>(next.size()) < params_.gap_min_landmarks &&
+        static_cast<int>(keep.size()) < params_.gap_max_candidates)
+    {
+        cv::Mat mask(current_gray.size(), CV_8U, cv::Scalar(255));
+        const int r = std::max(2, static_cast<int>(params_.min_feature_distance));
+        for (const auto &l : next) cv::circle(mask, l.px, r, cv::Scalar(0), -1);
+        for (const auto &c : keep) cv::circle(mask, c.px, r, cv::Scalar(0), -1);
+        std::vector<cv::Point2f> corners;
+        cv::goodFeaturesToTrack(current_gray, corners, params_.gap_max_candidates - static_cast<int>(keep.size()),
+                                params_.feature_quality, params_.min_feature_distance, mask);
+        for (const auto &u : corners)
+        {
+            GapCandidate c;
+            c.px_first = u; c.px = u;
+            keep.push_back(c);
+        }
+    }
+    gap_landmarks_ = std::move(next);
+    gap_cands_ = std::move(keep);
+    diagnostics_.gap_landmarks = static_cast<int>(gap_landmarks_.size());
+    diagnostics_.gap_candidates = static_cast<int>(gap_cands_.size());
+}
 
 #endif  // VISUAL_FUSION_HPP
